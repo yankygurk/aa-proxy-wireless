@@ -9,6 +9,7 @@ object Native {
     const val FLAG_NO_MEDIA_SINK = 8
     const val FLAG_NO_TTS_SINK = 16
     const val FLAG_NO_BLUETOOTH = 32
+    const val FLAG_NO_SYSTEM_SINK = 64
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4

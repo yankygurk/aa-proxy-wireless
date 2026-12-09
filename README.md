@@ -25,6 +25,7 @@ A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/Andrey
 - **Developer mode** — enables Android Auto testing and development capabilities.
 - **Media audio on the phone** — removes the head unit's media audio channel, so music plays through the phone's own audio output (for example the car's factory Bluetooth) instead of the head unit.
 - **Navigation voice on the phone** — the same for spoken directions and assistant replies.
+- **System sounds on the phone** — the same for system sounds, so the head unit gets no Android Auto audio at all.
 - **Hide head unit Bluetooth** — hides the head unit's Bluetooth address from Android Auto, so calls are not tied to the head unit.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.

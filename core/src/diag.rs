@@ -1,8 +1,10 @@
 //! Diagnostics: X.509 summaries and channel-0 control-message decode.
 //! Metadata only (no payloads, no keys); verbose output is gated behind the diag flag.
 
-use crate::protos::AuthResponse;
-use crate::protos::ControlMessageType::MESSAGE_AUTH_COMPLETE;
+use crate::protos::ControlMessageType::{
+    MESSAGE_AUTH_COMPLETE, MESSAGE_SERVICE_DISCOVERY_RESPONSE,
+};
+use crate::protos::{AuthResponse, ServiceDiscoveryResponse};
 use log::info;
 use protobuf::Message;
 use rustls::Connection;
@@ -196,6 +198,31 @@ pub fn log_control(side: &str, plain: &[u8]) {
             "{side}: channel 0 message too short ({} bytes)",
             plain.len()
         ),
+    }
+}
+
+/// Logs every service of a channel-0 SERVICE_DISCOVERY_RESPONSE (`[msg_id][protobuf]`), one line each.
+/// Shows which audio sinks and input devices the car announces; may include the car's Bluetooth address.
+pub fn log_sdr(side: &str, plain: &[u8]) {
+    if be16(plain, 0) != Some(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16) {
+        return;
+    }
+    match ServiceDiscoveryResponse::parse_from_bytes(&plain[2..]) {
+        Ok(r) => {
+            info!(
+                "{side}: SDR make={:?} model={:?} services={}",
+                r.make(),
+                r.model(),
+                r.services.len()
+            );
+            for s in &r.services {
+                info!(
+                    "{side}: SDR service {}",
+                    protobuf::text_format::print_to_string(s)
+                );
+            }
+        }
+        Err(e) => info!("{side}: SDR unparseable: {e}"),
     }
 }
 

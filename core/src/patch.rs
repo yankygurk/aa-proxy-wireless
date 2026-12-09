@@ -15,6 +15,7 @@ pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NO_MEDIA_SINK: i32 = 8;
 pub const FLAG_NO_TTS_SINK: i32 = 16;
 pub const FLAG_NO_BLUETOOTH: i32 = 32;
+pub const FLAG_NO_SYSTEM_SINK: i32 = 64;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -32,6 +33,8 @@ pub struct Opts {
     pub no_tts_sink: bool,
     /// The head unit's Bluetooth is hidden, so Android Auto does not bind calls and audio routing to it.
     pub no_bluetooth: bool,
+    /// System sounds stay on the phone too, so the head unit gets no Android Auto audio at all.
+    pub no_system_sink: bool,
 }
 
 impl Opts {
@@ -45,6 +48,7 @@ impl Opts {
             no_media_sink: flags & FLAG_NO_MEDIA_SINK != 0,
             no_tts_sink: flags & FLAG_NO_TTS_SINK != 0,
             no_bluetooth: flags & FLAG_NO_BLUETOOTH != 0,
+            no_system_sink: flags & FLAG_NO_SYSTEM_SINK != 0,
         }
     }
 }
@@ -71,6 +75,7 @@ impl Patcher {
                     || o.no_media_sink
                     || o.no_tts_sink
                     || o.no_bluetooth
+                    || o.no_system_sink
             }
             ch => self.sensor == Some(ch),
         }
@@ -204,31 +209,33 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
         }
     }
 
-    if o.no_tts_sink {
-        // As in aa-proxy-rs: relabelled, not removed, so the car keeps the channel it expects.
-        for sink in sdr
-            .services
-            .iter_mut()
-            .filter_map(|s| s.media_sink_service.as_mut())
-            .filter(|m| audio(m, AudioStreamType::AUDIO_STREAM_GUIDANCE))
-        {
-            sink.set_audio_type(AudioStreamType::AUDIO_STREAM_SYSTEM_AUDIO);
-            info!(
-                "patch: guidance (TTS) sink relabelled as system audio, speech stays on the phone"
-            );
-            changed = true;
+    // Removed outright, as OpenAuto and Open Headunit do to leave audio on the phone. aa-proxy-rs relabels the
+    // guidance sink as system audio instead; with that, spoken directions were silent on a NavTool head unit.
+    for (on, t, what) in [
+        (
+            o.no_media_sink,
+            AudioStreamType::AUDIO_STREAM_MEDIA,
+            "media",
+        ),
+        (
+            o.no_tts_sink,
+            AudioStreamType::AUDIO_STREAM_GUIDANCE,
+            "guidance",
+        ),
+        (
+            o.no_system_sink,
+            AudioStreamType::AUDIO_STREAM_SYSTEM_AUDIO,
+            "system",
+        ),
+    ] {
+        if !on {
+            continue;
         }
-    }
-
-    if o.no_media_sink {
         let len = sdr.services.len();
-        sdr.services.retain(|s| {
-            !s.media_sink_service
-                .as_ref()
-                .is_some_and(|m| audio(m, AudioStreamType::AUDIO_STREAM_MEDIA))
-        });
+        sdr.services
+            .retain(|s| !s.media_sink_service.as_ref().is_some_and(|m| audio(m, t)));
         if sdr.services.len() != len {
-            info!("patch: media audio sink removed, media stays on the phone");
+            info!("patch: {what} audio sink removed, that audio stays on the phone");
             changed = true;
         }
     }
@@ -410,13 +417,14 @@ mod tests {
                 ..Default::default()
             }
         );
-        let audio = FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH;
+        let audio = FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH | FLAG_NO_SYSTEM_SINK;
         assert_eq!(
             Opts::from_flags(0, audio),
             Opts {
                 no_media_sink: true,
                 no_tts_sink: true,
                 no_bluetooth: true,
+                no_system_sink: true,
                 ..Default::default()
             }
         );
@@ -643,9 +651,18 @@ mod tests {
             no_tts_sink: true,
             ..Default::default()
         });
-        assert_eq!(ids(&r), [1, 3, 4, 5, 6]);
-        assert_eq!(audio_sinks(&r), [(3, MEDIA), (4, SYSTEM), (5, SYSTEM)]);
-        assert_eq!(r.services[2].media_sink_service.audio_configs.len(), 1);
+        assert_eq!(ids(&r), [1, 3, 5, 6]);
+        assert_eq!(audio_sinks(&r), [(3, MEDIA), (5, SYSTEM)]);
+    }
+
+    #[test]
+    fn system_sink() {
+        let r = audio_run(Opts {
+            no_system_sink: true,
+            ..Default::default()
+        });
+        assert_eq!(ids(&r), [1, 3, 4, 6]);
+        assert_eq!(audio_sinks(&r), [(3, MEDIA), (4, GUIDANCE)]);
     }
 
     #[test]
@@ -665,10 +682,18 @@ mod tests {
             0,
             FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH,
         ));
-        assert_eq!(ids(&r), [1, 4, 5, 6]);
-        assert_eq!(audio_sinks(&r), [(4, SYSTEM), (5, SYSTEM)]);
+        assert_eq!(ids(&r), [1, 5, 6]);
+        assert_eq!(audio_sinks(&r), [(5, SYSTEM)]);
         assert!(r.services.iter().all(|s| s.bluetooth_service.is_none()));
         assert!(main_video(&r.services[0].media_sink_service));
+
+        let r = audio_run(Opts::from_flags(
+            0,
+            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_SYSTEM_SINK,
+        ));
+        assert_eq!(ids(&r), [1, 6]);
+        assert!(audio_sinks(&r).is_empty());
+        assert_eq!(r.services[1].bluetooth_service.car_address(), CAR_BT);
     }
 
     #[test]
@@ -676,7 +701,7 @@ mod tests {
         // The base fixture has no audio sinks and no Bluetooth service.
         let mut p = Patcher::new(Opts::from_flags(
             0,
-            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH,
+            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH | FLAG_NO_SYSTEM_SINK,
         ));
         assert!(p.wants(0) && !p.wants(SENSOR_CH));
         let orig = sdr();

@@ -207,8 +207,13 @@ impl Rewriter {
         let (flags, _, mut msg) = e.remove();
         if h.ch == 0 {
             car_control(&msg, self.diag)?;
+            if self.diag {
+                diag::log_sdr("car", &msg);
+            }
         }
-        self.patcher.car_to_phone(h.ch, &mut msg)?;
+        if self.patcher.car_to_phone(h.ch, &mut msg)? && self.diag && h.ch == 0 {
+            diag::log_sdr("patched", &msg);
+        }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
         }

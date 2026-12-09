@@ -42,6 +42,8 @@
 	<string name="media_desc">Removes the head unit\'s media audio channel from Android Auto, so music and other media play through the phone\'s own audio output, such as the car\'s factory Bluetooth, instead of the head unit.</string>
 	<string name="tts">Navigation voice on the phone</string>
 	<string name="tts_desc">Does the same for spoken directions and assistant replies.</string>
+	<string name="sys">System sounds on the phone</string>
+	<string name="sys_desc">Also removes the head unit\'s system sound channel, so the head unit gets no Android Auto audio at all. Try it if spoken directions stay silent.</string>
 	<string name="bt">Hide head unit Bluetooth</string>
 	<string name="bt_desc">Hides the head unit\'s Bluetooth address from Android Auto, so it does not tie calls and audio routing to the head unit. Calls then use whichever Bluetooth hands-free device the phone prefers.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
