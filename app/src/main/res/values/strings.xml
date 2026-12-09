@@ -50,7 +50,7 @@
 
 	<string name="diag">Diagnostics</string>
 	<string name="diag_toggle">Detailed logging</string>
-	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses, and the key presses and touch positions that the car\'s controls send.</string>
+	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses, and the key presses and touch positions that the car\'s controls send. While logging is on, each session also runs a one-time read-only check of which network ports and Bluetooth services the head unit exposes.</string>
 	<string name="diag_bt">For Bluetooth connection problems: Android only lets apps read their own logs, so please also enable Developer options &gt; “Enable Bluetooth HCI snoop log”, turn Bluetooth off and on again, reproduce the problem, then create a bug report with Developer options &gt; “Take bug report”.</string>
 	<string name="share">Share diagnostic report</string>
 	<string name="clear">Clear logs</string>

@@ -209,6 +209,7 @@ class ProxyService : Service() {
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:session")
                 .apply { setReferenceCounted(false) }
         wake.acquire()
+        Probe.reset()
         try {
             var attempt = 1
             while (true) {
@@ -319,6 +320,8 @@ class ProxyService : Service() {
             car = new.connectTcp(net, ep.ip, ep.port)
         }
         track(car)
+        // Read-only: look for any other interface the unit exposes while we are on its Wi-Fi and Bluetooth.
+        wifi?.let { Probe.start(this, device, it, ep.ip) }
         status("Waiting for Android Auto head unit server")
         // Last step and exactly once: each accepted connection consumes the server's single session
         while (true) {

@@ -106,6 +106,9 @@ class CarWifi(
     /** The live network if joined with [info]; call on the connect() thread. */
     fun joined(info: CarWifiInfo): Network? = network?.takeIf { this.info == info }
 
+    /** The joined car network, for read-only diagnostics (see [Probe]); null once lost or closed. */
+    fun bound(): Network? = network
+
     fun connectTcp(
         network: Network,
         ip: String,

@@ -13,7 +13,7 @@ A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/Andrey
 
 The fork targets API 36 instead of 37: for apps that target 37, Android 17 silences audio played from the background unless the foreground service was started while the app was visible, and the proxy also starts on its own when the car connects.
 
-With detailed logging on, the log also records what the car's controls send to Android Auto (key codes and touch positions), which is how missing controls are investigated.
+With detailed logging on, the log also records what the car's controls send to Android Auto (key codes and touch positions), which is how missing controls are investigated. Each session additionally runs a one-time, read-only scan of the head unit while connected — which TCP ports it accepts on its Wi-Fi and which Bluetooth services it advertises — to find any interface besides Android Auto. The scan only connects, reads, and at most sends a single HTTP GET; it never changes the unit.
 
 ## Requirements
 
