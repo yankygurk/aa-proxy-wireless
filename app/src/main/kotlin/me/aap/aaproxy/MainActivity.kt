@@ -13,6 +13,8 @@ import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build.VERSION.SDK_INT
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -95,6 +98,22 @@ class MainActivity : ComponentActivity() {
         refresh()
     }
 
+    // Diagnostics: what an external input device, such as the head unit's Bluetooth HID, sends while the app is open
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        Probe.seen(ev)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        Probe.seen(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        Probe.seen(event)
+        return super.dispatchKeyEvent(event)
+    }
+
     @SuppressLint("MissingPermission")
     private fun refresh() {
         granted = PERMS.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
@@ -162,6 +181,7 @@ class MainActivity : ComponentActivity() {
         val ready = granted && association != null
         val carName = devices.firstOrNull { it.address == car }?.name ?: car ?: stringResource(R.string.car_unknown)
         var setupExpanded by remember(ready) { mutableStateOf(!ready) }
+        var focusExpanded by remember { mutableStateOf(true) }
         var diagExpanded by remember { mutableStateOf(false) }
         var updateExpanded by remember { mutableStateOf(false) }
         var helpExpanded by remember { mutableStateOf(false) }
@@ -223,6 +243,18 @@ class MainActivity : ComponentActivity() {
                     Toggle(stringResource(R.string.guidance), stringResource(R.string.guidance_desc), prefs::guidanceOnPhone)
                     Toggle(stringResource(R.string.bt), stringResource(R.string.bt_desc), prefs::noBluetooth)
                     Toggle(stringResource(R.string.steady), stringResource(R.string.steady_desc), prefs::steadyClicks)
+                    Hint(stringResource(R.string.changes_hint))
+                }
+
+                CollapsibleSection(
+                    stringResource(R.string.focus),
+                    focusExpanded,
+                    { focusExpanded = !focusExpanded },
+                ) {
+                    Hint(stringResource(R.string.focus_desc))
+                    FocusPad()
+                    Toggle(stringResource(R.string.focus_select), stringResource(R.string.focus_select_desc), prefs::focusSelect)
+                    Toggle(stringResource(R.string.focus_tracks), stringResource(R.string.focus_tracks_desc), prefs::trackFocus)
                     Hint(stringResource(R.string.changes_hint))
                 }
 
@@ -289,6 +321,39 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    /** Sends focus moves and keys to Android Auto by hand, to try the highlight on the car screen. */
+    @Composable
+    private fun FocusPad() {
+        var note by remember { mutableStateOf("") }
+        val idle = stringResource(R.string.focus_idle)
+        val key = { code: Int -> note = if (Native.input(Native.INPUT_KEY, code, 0)) "" else idle }
+        val turn = { steps: Int -> note = if (Native.input(Native.INPUT_ROTARY, 0, steps)) "" else idle }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PadButton(stringResource(R.string.focus_prev)) { turn(-1) }
+                PadButton("▲") { key(KeyEvent.KEYCODE_DPAD_UP) }
+                PadButton(stringResource(R.string.focus_next)) { turn(1) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PadButton("◀") { key(KeyEvent.KEYCODE_DPAD_LEFT) }
+                PadButton(stringResource(R.string.focus_ok)) { key(KeyEvent.KEYCODE_DPAD_CENTER) }
+                PadButton("▶") { key(KeyEvent.KEYCODE_DPAD_RIGHT) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PadButton(stringResource(R.string.focus_back)) { key(KeyEvent.KEYCODE_BACK) }
+                PadButton("▼") { key(KeyEvent.KEYCODE_DPAD_DOWN) }
+                PadButton(stringResource(R.string.focus_home)) { key(KeyEvent.KEYCODE_HOME) }
+            }
+            if (note.isNotEmpty()) Hint(note)
+        }
+    }
+
+    @Composable
+    private fun RowScope.PadButton(
+        label: String,
+        onClick: () -> Unit,
+    ) = FilledTonalButton(onClick, Modifier.weight(1f).heightIn(min = 56.dp)) { Text(label) }
 
     @SuppressLint("MissingPermission")
     @Composable

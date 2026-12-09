@@ -233,6 +233,13 @@ class ProxyService : Service() {
                     } else {
                         null
                     }
+                // The car's track buttons, heard over the car's own Bluetooth, move Android Auto's highlight
+                val wheel =
+                    if (prefs.trackFocus) {
+                        runCatching { WheelKeys(this) }.onFailure { Log.w(TAG, "No wheel keys", it) }.getOrNull()
+                    } else {
+                        null
+                    }
                 val err =
                     try {
                         status("Running")
@@ -256,6 +263,7 @@ class ProxyService : Service() {
                             guidance?.detachFd() ?: -1,
                         )
                     } finally {
+                        wheel?.close()
                         guidance?.close()
                         closeAll(boot, wifi)
                     }

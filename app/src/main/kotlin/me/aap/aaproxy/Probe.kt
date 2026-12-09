@@ -11,6 +11,10 @@ import android.net.Network
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyEvent
+import android.view.MotionEvent
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -103,6 +107,7 @@ object Probe {
         Thread.sleep(SETTLE_MS)
         Log.i(TAG, "Probe: read-only scan of the head unit at $ip (detailed logging is on)")
         link(ctx, wifi.bound())
+        inputs()
         bluetooth(ctx, device)
         val net = wifi.bound()
         if (net == null) {
@@ -123,6 +128,83 @@ object Probe {
         val addrs = lp.linkAddresses.joinToString { it.address.hostAddress ?: "?" }
         val gw = lp.routes.mapNotNull { it.gateway?.hostAddress }.distinct().joinToString()
         Log.i(TAG, "Probe: phone $addrs on ${lp.interfaceName}, gateway $gw")
+    }
+
+    // --- Input devices: what the head unit's Bluetooth HID is, and what it sends ---------------------
+
+    private val SOURCES =
+        listOf(
+            InputDevice.SOURCE_KEYBOARD to "keyboard",
+            InputDevice.SOURCE_DPAD to "dpad",
+            InputDevice.SOURCE_GAMEPAD to "gamepad",
+            InputDevice.SOURCE_TOUCHSCREEN to "touchscreen",
+            InputDevice.SOURCE_MOUSE to "mouse",
+            InputDevice.SOURCE_MOUSE_RELATIVE to "relative mouse",
+            InputDevice.SOURCE_TOUCHPAD to "touchpad",
+            InputDevice.SOURCE_JOYSTICK to "joystick",
+            InputDevice.SOURCE_ROTARY_ENCODER to "rotary encoder",
+        )
+    private val KEYS =
+        intArrayOf(
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_HOME,
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        )
+
+    @Volatile private var lastMove = 0L
+
+    /** The external input devices Android has, the head unit's Bluetooth HID among them: what kind each is. */
+    private fun inputs() {
+        var external = 0
+        for (id in InputDevice.getDeviceIds()) {
+            val d = InputDevice.getDevice(id) ?: continue
+            if (d.isVirtual || !d.isExternal) continue
+            external++
+            val kinds = SOURCES.filter { (bits, _) -> d.sources and bits == bits }.joinToString { it.second }
+            val has = d.hasKeys(*KEYS)
+            val keys = KEYS.filterIndexed { i, _ -> has[i] }.joinToString { KeyEvent.keyCodeToString(it).removePrefix("KEYCODE_") }
+            val axes = d.motionRanges.joinToString { "${MotionEvent.axisToString(it.axis)} ${it.min}..${it.max}" }
+            Log.i(
+                TAG,
+                "Probe: input device \"${d.name}\" vendor 0x${d.vendorId.toString(16)} product 0x${d.productId.toString(16)}: " +
+                    "$kinds; keys: ${keys.ifEmpty { "none of interest" }}; axes: ${axes.ifEmpty { "none" }}",
+            )
+        }
+        if (external == 0) Log.i(TAG, "Probe: no external input devices")
+    }
+
+    /** Diagnostics: an event of an external input device that reached the app while it is open. */
+    fun seen(e: InputEvent) {
+        if (!Diag.on) return
+        val d = e.device ?: return
+        if (!d.isExternal) return
+        when (e) {
+            is KeyEvent -> {
+                val action = if (e.action == KeyEvent.ACTION_DOWN) "down" else "up"
+                Log.i(TAG, "HID: \"${d.name}\" key ${KeyEvent.keyCodeToString(e.keyCode)} $action")
+            }
+
+            is MotionEvent -> {
+                val moving = e.actionMasked == MotionEvent.ACTION_HOVER_MOVE || e.actionMasked == MotionEvent.ACTION_MOVE
+                val now = SystemClock.elapsedRealtime()
+                // Moves arrive in long runs
+                if (moving && now - lastMove < 250) return
+                if (moving) lastMove = now
+                Log.i(
+                    TAG,
+                    "HID: \"${d.name}\" ${MotionEvent.actionToString(e.actionMasked)} at ${e.x.toInt()},${e.y.toInt()} " +
+                        "buttons ${e.buttonState} source 0x${e.source.toString(16)}",
+                )
+            }
+        }
     }
 
     // --- Bluetooth: advertised services (read-only SDP) ---------------------------------------------

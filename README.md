@@ -4,7 +4,7 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 
 ## This fork
 
-A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/AndreyPavlenko/aa-proxy-wireless) that adds the audio options listed under Features. The `Personal build` workflow builds the `car-bt-audio` branch and publishes the APK under Releases; the app's updater checks this fork. APKs are signed with the key in `personal-build/keystore.jks`, which is public on purpose so that builds need no repository secrets. Treat them as personal test builds, not as trusted releases.
+A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/AndreyPavlenko/aa-proxy-wireless) that adds the audio and control options listed under Features. The `Personal build` workflow builds the `car-bt-audio` branch and publishes the APK under Releases; the app's updater checks this fork. APKs are signed with the key in `personal-build/keystore.jks`, which is public on purpose so that builds need no repository secrets. Treat them as personal test builds, not as trusted releases.
 
 ## How it differs from aa-proxy-rs
 
@@ -31,6 +31,7 @@ With detailed logging on, the log also records what the car's controls send to A
 - **Navigation voice on the phone** — also plays spoken directions and assistant replies through the phone's audio output, next to the media audio. Android Auto disconnects from a head unit that offers no audio channel at all, so the head unit keeps its guidance channel and the proxy plays a copy of that audio on the phone. Works together with the option above.
 - **Hide head unit Bluetooth** — hides the head unit's Bluetooth address from Android Auto, so calls are not tied to the head unit.
 - **Steady clicks** — for head units that drive a pointer with a joystick or knob: holds a press to a tap when the pointer slips during the click, so presses are not misread as short swipes. Drags still pass through once the pointer travels past a threshold.
+- **Highlight control** (experimental) — Android Auto can move a highlight from item to item and select the highlighted item, as it does in cars with a control knob. A head unit that only drives a pointer never asks for this, so the proxy sends the focus moves on its behalf: from a test pad in the app, or from the car's next/previous track buttons ("Track buttons move the highlight": keys the head unit reports itself, and media keys that reach the phone over the car's own Bluetooth). With "Press selects the highlighted item", a press on the car's joystick then selects the highlighted item instead of clicking where the pointer is; a press after the pointer was moved, or a drag, works as before.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.
 

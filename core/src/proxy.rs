@@ -1,6 +1,7 @@
 //! One MITM session: version exchange and a TLS handshake per side, then car<->phone relay.
 // Ported from aa-proxy-rs mitm.rs proxy() (Copyright (C) Mariusz Białończyk and aa-proxy-rs contributors), GPL-2.0-only.
 
+use crate::focus::{self, Emit, Focus};
 use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{Opts, Patcher};
@@ -158,6 +159,7 @@ impl Side {
 struct Hooks {
     tap: Tap,
     steady: Steady,
+    focus: Focus,
 }
 
 /// Delivers car->phone messages reassembled on ch0, the overlay's video channel and channels the patcher wants patched.
@@ -221,11 +223,10 @@ impl Rewriter {
             if self.diag {
                 diag::log_sdr("car", &msg);
             }
-            if self.diag || hooks.steady.on() {
-                if let Some(ch) = diag::input_channel(&msg) {
-                    hooks.tap.set_input(ch);
-                    hooks.steady.set_input(ch);
-                }
+            if let Some((ch, keys)) = focus::announced(&msg) {
+                hooks.tap.set_input(ch);
+                hooks.steady.set_input(ch);
+                hooks.focus.set_input(ch, keys);
             }
         }
         if self.patcher.car_to_phone(h.ch, &mut msg)? && self.diag && h.ch == 0 {
@@ -321,6 +322,35 @@ fn inject(ov: &mut Overlay, car: &mut Side, phone: &mut Side) -> Result<()> {
             )
         },
     )
+}
+
+/// Appends the reports that focus navigation queued for the phone. Those it had held back are reports of the
+/// car, and are steadied like any other.
+fn focus_out(hooks: &mut Hooks, phone: &mut Side) -> Result<()> {
+    let Some(ch) = hooks.focus.channel() else {
+        return Ok(());
+    };
+    let flags = ENCRYPTED | FIRST | LAST;
+    for e in hooks.focus.take() {
+        let m = match e {
+            Emit::Made(m) => m,
+            Emit::Held(mut m) => {
+                let h = Header {
+                    ch,
+                    flags,
+                    total: 0,
+                    hlen: 4,
+                    len: m.len(),
+                };
+                if !hooks.steady.car(&h, &mut m) {
+                    continue;
+                }
+                m
+            }
+        };
+        put(&mut phone.tls, &mut phone.out, ch, flags, 0, &m)?;
+    }
+    Ok(())
 }
 
 /// Appends pending handshake records as one ENCAPSULATED_SSL control frame.
@@ -424,7 +454,10 @@ fn pump(
                     let fwd = match rw {
                         Some(_) => {
                             hooks.tap.car(&h, plain);
-                            hooks.steady.car(&h, plain) && ov.car(h.ch, plain)
+                            // Focus navigation may hold a press back; what it passes on after all goes first.
+                            let pass = hooks.focus.car(&h, plain);
+                            focus_out(hooks, dst)?;
+                            pass && hooks.steady.car(&h, plain) && ov.car(h.ch, plain)
                         }
                         None => {
                             hooks.tap.phone(&h, plain);
@@ -474,7 +507,15 @@ pub async fn run(
     let mut hooks = Hooks {
         tap: Tap::new(guidance, diag),
         steady: Steady::new(opts.steady_clicks, diag),
+        focus: Focus::new(
+            focus::Opts {
+                select: opts.focus_select,
+                tracks: opts.track_focus,
+            },
+            diag,
+        ),
     };
+    hooks.focus.listen();
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -487,6 +528,7 @@ pub async fn run(
             r = phone.sock.writable(), if phone.pending() > 0 => r.map(|_| (false, false))?,
             _ = tick.tick() => (true, true),
             _ = ov.woken() => (false, true),
+            _ = hooks.focus.woken() => (false, true),
         };
         if timed {
             let now = Instant::now();
@@ -535,6 +577,8 @@ pub async fn run(
         if poll {
             ov.poll(Instant::now());
             inject(&mut ov, &mut car, &mut phone)?;
+            hooks.focus.poll();
+            focus_out(&mut hooks, &mut phone)?;
         }
         car.flush()?;
         phone.flush()?;
@@ -820,6 +864,8 @@ mod tests {
         use crate::protos::{InputReport, Service, ServiceDiscoveryResponse};
         use protobuf::Message;
 
+        // No commands of other tests while this session would carry them out.
+        let _turn = focus::serial();
         const INPUT: u8 = 2;
         let mut sdr = ServiceDiscoveryResponse::new();
         let mut input = Service::new();
@@ -905,6 +951,156 @@ mod tests {
         proxy.join().unwrap().unwrap();
     }
 
+    /// Focus navigation end to end: a command from the app moves the highlight, the car's press selects the
+    /// highlighted item, and a press that turns into a drag is passed on, steadied, as the touch it is.
+    #[test]
+    fn commands_and_presses_drive_the_highlight() {
+        use crate::focus::KIND_ROTARY;
+        use crate::protos::key_event::Key;
+        use crate::protos::touch_event::Pointer;
+        use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
+        use crate::protos::InputMessageId::{
+            INPUT_MESSAGE_INPUT_REPORT, INPUT_MESSAGE_KEY_BINDING_RESPONSE,
+        };
+        use crate::protos::PointerAction::{self, ACTION_DOWN, ACTION_MOVED, ACTION_UP};
+        use crate::protos::{InputReport, KeyBindingResponse, Service, ServiceDiscoveryResponse};
+        use protobuf::Message;
+        use std::sync::mpsc;
+
+        let _turn = focus::serial();
+        const INPUT: u8 = 2;
+        const RIGHT: u32 = 22;
+        const CENTER: u32 = 23;
+        const ROTARY: u32 = 65_536;
+        const REPORT: [u8; 2] = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut input = Service::new();
+        input.set_id(INPUT.into());
+        input
+            .input_source_service
+            .mut_or_insert_default()
+            .keycodes_supported = vec![19, 20, 21, 22, 23, 65_536];
+        sdr.services.push(input);
+        let mut announce = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut announce).unwrap();
+        let mut bound = (INPUT_MESSAGE_KEY_BINDING_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        let mut status = KeyBindingResponse::new();
+        status.set_status(0);
+        status.write_to_vec(&mut bound).unwrap();
+
+        let report = |f: &dyn Fn(&mut InputReport)| {
+            let mut r = InputReport::new();
+            r.set_timestamp(1);
+            f(&mut r);
+            let mut m = REPORT.to_vec();
+            r.write_to_vec(&mut m).unwrap();
+            m
+        };
+        let touch = |action: PointerAction, x: u32, y: u32| {
+            report(&|r| {
+                let mut p = Pointer::new();
+                p.set_x(x);
+                p.set_y(y);
+                p.set_pointer_id(0);
+                let t = r.touch_event.mut_or_insert_default();
+                t.pointer_data.push(p);
+                t.set_action(action);
+            })
+        };
+        let right = report(&|r| {
+            let mut k = Key::new();
+            k.set_keycode(RIGHT);
+            k.set_down(true);
+            k.set_metastate(0);
+            r.key_event.mut_or_insert_default().keys.push(k);
+        });
+        // The car's part after the highlight moved: a press, a D-pad key of its own, and a press that drags.
+        let sent = [
+            touch(ACTION_DOWN, 100, 100),
+            touch(ACTION_UP, 100, 100),
+            right.clone(),
+            touch(ACTION_DOWN, 684, 75),
+            touch(ACTION_MOVED, 656, 50),
+            touch(ACTION_MOVED, 700, 50),
+            touch(ACTION_UP, 700, 50),
+        ];
+        // The drag as the phone gets it: from the press, without the jump of the car's first move.
+        let drag = [
+            touch(ACTION_DOWN, 684, 75),
+            touch(ACTION_MOVED, 728, 75),
+            touch(ACTION_UP, 728, 75),
+        ];
+
+        let opts = Opts {
+            steady_clicks: true,
+            focus_select: true,
+            ..Opts::default()
+        };
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        let proxy = thread::spawn(move || run_proxy(phone, car, opts, None));
+        let (step, steps) = mpsc::channel();
+        let relayed = (announce.clone(), bound.clone());
+        let phone = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            assert_eq!(p.recv().1, relayed.0);
+            let mut next = || {
+                let (h, m) = p.recv();
+                assert_eq!((h.ch, h.flags), (INPUT, ENCRYPTED | FIRST | LAST));
+                m
+            };
+            let made = |m: Vec<u8>| {
+                assert_eq!(m[..2], REPORT);
+                let r = InputReport::parse_from_bytes(&m[2..]).unwrap();
+                assert!(r.touch_event.is_none() && r.timestamp() > 1);
+                r
+            };
+            assert_eq!(next(), relayed.1);
+            step.send(()).unwrap();
+            // The command from the app.
+            let r = made(next());
+            let turn = &r.relative_event.data[0];
+            assert_eq!((turn.keycode(), turn.delta()), (ROTARY, 1));
+            step.send(()).unwrap();
+            // The car's press, as a press of the select key.
+            for down in [true, false] {
+                let r = made(next());
+                let k = &r.key_event.keys[0];
+                assert_eq!((k.keycode(), k.down()), (CENTER, down));
+            }
+            assert_eq!(next(), right);
+            for want in drag {
+                assert_eq!(next(), want);
+            }
+        });
+
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, VERSION_REQ);
+        assert_eq!(c.recv().1, VERSION_RESP);
+        c.handshake();
+        c.send(0, FIRST | LAST, 0, AUTH);
+        c.send(0, ENCRYPTED | FIRST | LAST, 0, &announce);
+        c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, &bound);
+        // Once the phone has the car's answer, the session takes commands.
+        steps.recv().unwrap();
+        assert!(focus::command(KIND_ROTARY, 0, 1));
+        steps.recv().unwrap();
+        for m in &sent {
+            c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, m);
+        }
+        phone.join().unwrap();
+        drop(c);
+        proxy.join().unwrap().unwrap();
+    }
+
     /// A non-zero car AuthResponse.status ends the session with an actionable error, also when ch0 is rewritten.
     #[test]
     fn car_auth_failure_is_reported() {
@@ -972,6 +1168,7 @@ mod tests {
                 &mut Hooks {
                     tap: Tap::new(None, false),
                     steady: Steady::new(false, false),
+                    focus: Focus::new(focus::Opts::default(), false),
                 },
             )
         })

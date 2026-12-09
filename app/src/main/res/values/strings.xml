@@ -48,6 +48,19 @@
 	<string name="steady_desc">For head units with a joystick or knob that moves a pointer: keeps a press a tap even if the pointer slips a little while you click, so presses are not read as small swipes. Turn off if it makes dragging the map harder.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
+	<string name="focus">Highlight control</string>
+	<string name="focus_desc">Android Auto can move a highlight from item to item, as in a car with a control knob, and select the highlighted item. This head unit never asks for it, so the proxy does on its behalf. To try it, start the proxy, watch the car screen and tap the buttons below.</string>
+	<string name="focus_prev">⟲ Prev</string>
+	<string name="focus_next">Next ⟳</string>
+	<string name="focus_ok">OK</string>
+	<string name="focus_back">Back</string>
+	<string name="focus_home">Home</string>
+	<string name="focus_idle">The proxy is not connected to the car.</string>
+	<string name="focus_select">Press selects the highlighted item</string>
+	<string name="focus_select_desc">While the highlight is in use, a press on the car's joystick or knob selects the highlighted item instead of clicking where the pointer is. A press after the pointer was moved, or a drag, works as before and ends the use of the highlight.</string>
+	<string name="focus_tracks">Track buttons move the highlight</string>
+	<string name="focus_tracks_desc">Experimental. The car's next and previous track buttons (steering wheel, radio) move the highlight instead of changing the track; holding one selects the highlighted item (next) or goes back (previous). With media audio on the car's own Bluetooth the app listens for these buttons itself, and the music app no longer gets the car's track and pause buttons.</string>
+
 	<string name="diag">Diagnostics</string>
 	<string name="diag_toggle">Detailed logging</string>
 	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses, and the key presses and touch positions that the car\'s controls send. While logging is on, each session also runs a one-time read-only check of which network ports and Bluetooth services the head unit exposes.</string>

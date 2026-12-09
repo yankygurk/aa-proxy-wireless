@@ -10,6 +10,10 @@ object Native {
     const val FLAG_GUIDANCE_ON_PHONE = 16
     const val FLAG_NO_BLUETOOTH = 32
     const val FLAG_STEADY_CLICKS = 64
+    const val FLAG_FOCUS_SELECT = 128
+    const val FLAG_TRACK_FOCUS = 256
+    const val INPUT_KEY = 0
+    const val INPUT_ROTARY = 1
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4
@@ -31,6 +35,16 @@ object Native {
         diag: Int,
         guidanceFd: Int,
     ): String?
+
+    /** Sends one input to Android Auto on the car's behalf, through the running session. kind INPUT_KEY: code is
+     *  the key code, value 0 presses and releases it, 1 presses, 2 releases. kind INPUT_ROTARY: value is the
+     *  number of steps to move the highlight, negative for back. False if no session is running. Any thread. */
+    @JvmStatic
+    external fun input(
+        kind: Int,
+        code: Int,
+        value: Int,
+    ): Boolean
 
     /** Starts (true) or stops (false) on-demand transcoding in the current and future sessions. */
     @JvmStatic

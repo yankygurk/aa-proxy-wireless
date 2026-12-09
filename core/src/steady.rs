@@ -21,7 +21,7 @@ use protobuf::Message;
 /// Travel in pixels, along either axis and measured from the first reported move, that turns a press into a drag.
 const SLOP: i64 = 24;
 
-type Point = (i64, i64);
+pub(crate) type Point = (i64, i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Touch {
@@ -49,7 +49,7 @@ pub struct Steady {
 }
 
 /// The position and action of a report that carries one pointer's touch and nothing else.
-fn single(r: &InputReport) -> Option<(Point, PointerAction)> {
+pub(crate) fn single(r: &InputReport) -> Option<(Point, PointerAction)> {
     let t = r.touch_event.as_ref()?;
     let alone = r.key_event.is_none()
         && r.absolute_event.is_none()
@@ -63,7 +63,7 @@ fn single(r: &InputReport) -> Option<(Point, PointerAction)> {
     }
 }
 
-fn beyond(a: Point, b: Point) -> bool {
+pub(crate) fn beyond(a: Point, b: Point) -> bool {
     (a.0 - b.0).abs() > SLOP || (a.1 - b.1).abs() > SLOP
 }
 
@@ -83,10 +83,6 @@ impl Steady {
             input: None,
             touch: Touch::Idle,
         }
-    }
-
-    pub fn on(&self) -> bool {
-        self.on
     }
 
     /// The input channel whose touches are steadied.

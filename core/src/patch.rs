@@ -17,6 +17,8 @@ pub const FLAG_NO_MEDIA_SINK: i32 = 8;
 pub const FLAG_GUIDANCE_ON_PHONE: i32 = 16;
 pub const FLAG_NO_BLUETOOTH: i32 = 32;
 pub const FLAG_STEADY_CLICKS: i32 = 64;
+pub const FLAG_FOCUS_SELECT: i32 = 128;
+pub const FLAG_TRACK_FOCUS: i32 = 256;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -37,6 +39,10 @@ pub struct Opts {
     pub no_bluetooth: bool,
     /// A press on a joystick-driven pointer is a tap even if the pointer slips meanwhile (see steady.rs).
     pub steady_clicks: bool,
+    /// While Android Auto's highlight is in use, the car's press selects the highlighted item (see focus.rs).
+    pub focus_select: bool,
+    /// The car's next/previous track keys move the highlight (see focus.rs).
+    pub track_focus: bool,
 }
 
 impl Opts {
@@ -51,6 +57,8 @@ impl Opts {
             guidance_on_phone: flags & FLAG_GUIDANCE_ON_PHONE != 0,
             no_bluetooth: flags & FLAG_NO_BLUETOOTH != 0,
             steady_clicks: flags & FLAG_STEADY_CLICKS != 0,
+            focus_select: flags & FLAG_FOCUS_SELECT != 0,
+            track_focus: flags & FLAG_TRACK_FOCUS != 0,
         }
     }
 }
@@ -491,8 +499,18 @@ mod tests {
                 ..Default::default()
             }
         );
-        // Steadying touches needs nothing changed in service discovery.
-        assert!(!Patcher::new(Opts::from_flags(0, FLAG_STEADY_CLICKS)).wants(0));
+        let input = FLAG_STEADY_CLICKS | FLAG_FOCUS_SELECT | FLAG_TRACK_FOCUS;
+        assert_eq!(
+            Opts::from_flags(0, input),
+            Opts {
+                steady_clicks: true,
+                focus_select: true,
+                track_focus: true,
+                ..Default::default()
+            }
+        );
+        // Steadying touches and focus navigation need nothing changed in service discovery.
+        assert!(!Patcher::new(Opts::from_flags(0, input)).wants(0));
     }
 
     #[test]

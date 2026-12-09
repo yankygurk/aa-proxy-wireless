@@ -159,6 +159,18 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_overlay(
     let _ = catch_unwind(|| overlay::want(on));
 }
 
+/// Queues one input command for the running session (see focus.rs); any thread. False if no session took it.
+#[no_mangle]
+pub extern "system" fn Java_me_aap_aaproxy_Native_input(
+    _env: EnvUnowned,
+    _class: JClass,
+    kind: jint,
+    code: jint,
+    value: jint,
+) -> jboolean {
+    catch_unwind(|| crate::focus::command(kind, code, value)).unwrap_or(false)
+}
+
 /// One encoder output; copies `[off, off+len)` of the direct `buf`. Called on a codec thread.
 #[no_mangle]
 pub extern "system" fn Java_me_aap_aaproxy_Native_overlayOutput(

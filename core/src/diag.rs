@@ -278,19 +278,6 @@ pub fn log_sdr(side: &str, plain: &[u8]) {
 
 // --- input channel decode ------------------------------------------------------------------------
 
-/// The input source channel that a channel-0 SERVICE_DISCOVERY_RESPONSE announces.
-pub fn input_channel(plain: &[u8]) -> Option<u8> {
-    if be16(plain, 0) != Some(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16) {
-        return None;
-    }
-    let r = ServiceDiscoveryResponse::parse_from_bytes(&plain[2..]).ok()?;
-    let s = r
-        .services
-        .iter()
-        .find(|s| s.input_source_service.is_some())?;
-    u8::try_from(s.id()).ok()
-}
-
 /// One-line text of an input channel message `[msg_id][protobuf]`, and whether it only moves pointers that
 /// are already down. Those arrive in long runs.
 pub fn input_text(plain: &[u8]) -> (String, bool) {
@@ -388,33 +375,6 @@ mod tests {
         p.set_pointer_id(0);
         t.pointer_data.push(p);
         t.set_action(action);
-    }
-
-    #[test]
-    fn finds_the_input_channel() {
-        use crate::protos::Service;
-        let mut r = ServiceDiscoveryResponse::new();
-        for (id, input) in [(1, false), (2, true), (3, true)] {
-            let mut s = Service::new();
-            s.set_id(id);
-            if input {
-                s.input_source_service
-                    .mut_or_insert_default()
-                    .keycodes_supported
-                    .push(19);
-            } else {
-                s.media_sink_service.mut_or_insert_default();
-            }
-            r.services.push(s);
-        }
-        let sdr = MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16;
-        assert_eq!(input_channel(&msg(sdr, &r)), Some(2));
-        r.services.remove(1);
-        r.services.remove(1);
-        assert_eq!(input_channel(&msg(sdr, &r)), None);
-        assert_eq!(input_channel(&msg(sdr + 1, &r)), None);
-        assert_eq!(input_channel(&[0, 6, 0xff]), None);
-        assert_eq!(input_channel(&[0]), None);
     }
 
     #[test]
