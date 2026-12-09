@@ -253,6 +253,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     Hint(stringResource(R.string.focus_desc))
                     FocusPad()
+                    Toggle(stringResource(R.string.focus_push), stringResource(R.string.focus_push_desc), prefs::focusPush)
                     Toggle(stringResource(R.string.focus_select), stringResource(R.string.focus_select_desc), prefs::focusSelect)
                     Toggle(stringResource(R.string.focus_tracks), stringResource(R.string.focus_tracks_desc), prefs::trackFocus)
                     Hint(stringResource(R.string.changes_hint))
