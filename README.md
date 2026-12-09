@@ -2,6 +2,10 @@
 
 An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many thanks to the aa-proxy-rs developers, whose work this app is based on.
 
+## This fork
+
+A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/AndreyPavlenko/aa-proxy-wireless) that adds the three audio options listed under Features. The `Personal build` workflow builds the `car-bt-audio` branch and publishes the APK under Releases; the app's updater checks this fork. APKs are signed with the key in `personal-build/keystore.jks`, which is public on purpose so that builds need no repository secrets. Treat them as personal test builds, not as trusted releases.
+
 ## How it differs from aa-proxy-rs
 
 - **No intermediate device.** The proxy runs directly on the phone; no extra hardware such as a Raspberry Pi is needed.

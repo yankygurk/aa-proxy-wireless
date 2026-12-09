@@ -1,0 +1,135 @@
+name: Personal build
+
+# Builds this fork's APK without repository secrets and publishes it as a release:
+# - the Android Auto TLS certificates are taken from the upstream release APK, which bundles them;
+# - the APK is signed with the public personal-build key in personal-build/keystore.jks,
+#   so every build installs over the previous one.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [car-bt-audio]
+
+permissions:
+  contents: write # Publishes the APK as a release.
+
+concurrency:
+  group: personal-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_APK: https://github.com/AndreyPavlenko/aa-proxy-wireless/releases/download/v1.0.0/aa-proxy-wireless-1.0.0.apk
+
+jobs:
+  apk:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read versions
+        id: sdk
+        run: |
+          echo "ndk=$(sed -n 's/^android-ndk = "\(.*\)"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
+          echo "compile=$(sed -n 's/^android-compileSdk = "\(.*\)"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
+          version=$(sed -n 's/^\s*versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          : "${version:?versionName not found}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Install Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+            app/build/cargo
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+
+      - name: Test core
+        working-directory: core
+        run: cargo test --locked
+
+      - name: Install Android SDK packages
+        env:
+          NDK: ${{ steps.sdk.outputs.ndk }}
+          COMPILE_SDK: ${{ steps.sdk.outputs.compile }}
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-$COMPILE_SDK" "ndk;$NDK"
+
+      - name: Fetch the Android Auto certificates
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/certs"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/upstream.apk" "$UPSTREAM_APK"
+          unzip -j -o -q "$RUNNER_TEMP/upstream.apk" 'assets/certs/*.pem' -d "$dir"
+          rm -f "$RUNNER_TEMP/upstream.apk"
+          for f in hu_cert hu_key md_cert md_key; do
+            [ -s "$dir/$f.pem" ] || { echo "Missing $f.pem in the upstream APK" >&2; exit 1; }
+          done
+
+      - name: Write build configuration
+        run: |
+          {
+            printf 'sdk.dir=%s\n' "$ANDROID_HOME"
+            printf 'storeFile=%s\n' "$GITHUB_WORKSPACE/personal-build/keystore.jks"
+            printf 'storePassword=%s\n' personal-build
+            printf 'keyAlias=%s\n' personal-build
+            printf 'keyPassword=%s\n' personal-build
+            printf 'aa.certs.dir=%s\n' "$RUNNER_TEMP/certs"
+          } > local.properties
+
+      - name: Build APK
+        # The build cache would store the bundled private keys in the shared Gradle cache
+        run: ./gradlew --no-build-cache :app:assembleRelease
+
+      - name: Remove build configuration
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/certs" local.properties
+
+      - name: Verify APK
+        run: |
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)/apksigner
+          apk="aa-proxy-wireless-$VERSION.apk"
+          mv app/build/outputs/apk/release/app-release.apk "$apk"
+          "$apksigner" verify --print-certs "$apk"
+          libs=$(unzip -Z1 "$apk" | grep '^lib/' | cut -d/ -f2 | sort -u)
+          [ "$libs" = arm64-v8a ]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: aa-proxy-wireless-${{ env.VERSION }}.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          apk="aa-proxy-wireless-$VERSION.apk"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "$apk" --clobber
+          else
+            gh release create "$tag" "$apk" --target "$GITHUB_SHA" --title "$tag (personal build)" \
+              --notes "Personal build from $GITHUB_REF_NAME at $GITHUB_SHA."
+          fi
