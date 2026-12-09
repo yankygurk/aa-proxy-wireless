@@ -37,6 +37,11 @@ class GuidancePlayer(
         const val LEAD_MS = 150
         const val LEAD_IDLE_MS = 500
         const val MAX_RATE = 96_000
+
+        // Room in the player. A sleeping output (Bluetooth) takes half a second or more to start and plays
+        // nothing meanwhile, so the lead-in and the audio that keeps arriving have to wait here; with one
+        // second of room the end of a short sound was dropped.
+        const val BUFFER_S = 5
     }
 
     private val audio = ctx.getSystemService(AudioManager::class.java)
@@ -50,6 +55,7 @@ class GuidancePlayer(
     private var rate = 0
     private var frame = 0
     private var written = 0L
+    private var reported = false
 
     init {
         val pair = ParcelFileDescriptor.createReliableSocketPair()
@@ -135,8 +141,8 @@ class GuidancePlayer(
                             .setChannelMask(mask)
                             .build(),
                     ).setTransferMode(AudioTrack.MODE_STREAM)
-                    // One second of room; how much audio waits in it is set by the lead-in, not by this size
-                    .setBufferSizeInBytes(maxOf(min, rate * frame))
+                    // How much audio waits in the buffer is set by the lead-in, not by this size
+                    .setBufferSizeInBytes(maxOf(min, rate * frame * BUFFER_S))
                     .build()
             // Play from the first lead-in on, not only once the buffer is full
             t.setStartThresholdInFrames(rate / 100)
@@ -170,6 +176,7 @@ class GuidancePlayer(
             val ms = if (busy) LEAD_MS else LEAD_IDLE_MS
             val lead = t.write(silence, 0, rate * ms / 1000 * frame, AudioTrack.WRITE_NON_BLOCKING)
             if (lead > 0) written = played + lead / frame
+            reported = false
             Diag.log { "Guidance: audio after a pause, $ms ms lead-in, other audio playing: $busy" }
         }
         // Never blocks, so that the end of the session is always noticed; what does not fit is dropped
@@ -183,6 +190,19 @@ class GuidancePlayer(
         }
         if (w < size) Diag.log { "Guidance: player buffer full, ${size - w} bytes dropped" }
         written += w / frame
+        if (!reported) report(t)
         return w > 0
+    }
+
+    /** Logs where the audio plays, once per utterance, as soon as the system has routed it. */
+    private fun report(t: AudioTrack) {
+        val device = t.routedDevice ?: return
+        reported = true
+        Diag.log {
+            val volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val muted = if (audio.isStreamMute(AudioManager.STREAM_MUSIC)) ", muted" else ""
+            "Guidance: playing on ${device.productName} (device type ${device.type}), media volume $volume/$max$muted"
+        }
     }
 }
