@@ -11,6 +11,7 @@ mod jni;
 pub mod overlay;
 pub mod patch;
 mod proxy;
+mod tap;
 mod tls;
 
 pub use patch::Opts;
@@ -23,6 +24,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 /// Ok(()) when a peer closes after the handshake completed; Err with readable text otherwise.
 /// `diag`: verbose diagnostic logging (metadata only).
 /// `codec`: transcoder for the on-demand video overlay; None disables it.
+/// `guidance`: SOCK_SEQPACKET socket to the player of the guidance audio copy (packets as in tap.rs); None: no copy.
 pub fn run(
     phone: std::net::TcpStream,
     car: std::net::TcpStream,
@@ -30,10 +32,13 @@ pub fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn overlay::Codec>>,
+    guidance: Option<std::os::fd::OwnedFd>,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?
-        .block_on(proxy::run(phone, car, cert_dir, opts, diag, codec))
+        .block_on(proxy::run(
+            phone, car, cert_dir, opts, diag, codec, guidance,
+        ))
 }

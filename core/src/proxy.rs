@@ -5,11 +5,13 @@ use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{Opts, Patcher};
 use crate::protos::ControlMessageType::MESSAGE_ENCAPSULATED_SSL;
+use crate::tap::Tap;
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
 use rustls::Connection;
 use std::collections::hash_map::{Entry, HashMap};
 use std::io::ErrorKind::WouldBlock;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -161,6 +163,7 @@ struct Rewriter {
 
 impl Rewriter {
     /// False if the frame is not part of a patchable message and must be relayed as is.
+    #[allow(clippy::too_many_arguments)]
     fn frame(
         &mut self,
         h: Header,
@@ -169,6 +172,7 @@ impl Rewriter {
         dst: &mut Connection,
         out: &mut Vec<u8>,
         ov: &mut Overlay,
+        tap: &mut Tap,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
@@ -209,10 +213,16 @@ impl Rewriter {
             car_control(&msg, self.diag)?;
             if self.diag {
                 diag::log_sdr("car", &msg);
+                if let Some(ch) = diag::input_channel(&msg) {
+                    tap.set_input(ch);
+                }
             }
         }
         if self.patcher.car_to_phone(h.ch, &mut msg)? && self.diag && h.ch == 0 {
             diag::log_sdr("patched", &msg);
+        }
+        if let Some(guidance) = self.patcher.take_guidance() {
+            tap.set_guidance(guidance);
         }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
@@ -230,7 +240,7 @@ impl Rewriter {
 fn car_control(msg: &[u8], diag: bool) -> Result<()> {
     let Some(status) = diag::auth_status(msg) else {
         if diag {
-            diag::log_control("car", msg);
+            diag::log_control("car", 0, msg);
         }
         return Ok(());
     };
@@ -320,6 +330,7 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
+    tap: &mut Tap,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -385,18 +396,30 @@ fn pump(
             Stage::Ready if dst.stage != Stage::Ready => break,
             Stage::Ready => {
                 let done = match rw.as_deref_mut() {
-                    Some(rw) => {
-                        rw.frame(h, payload, &mut src.tls, &mut dst.tls, &mut dst.out, ov)?
-                    }
+                    Some(rw) => rw.frame(
+                        h,
+                        payload,
+                        &mut src.tls,
+                        &mut dst.tls,
+                        &mut dst.out,
+                        ov,
+                        tap,
+                    )?,
                     None => false,
                 };
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
-                    // Only the car side has a rewriter; the overlay sees both directions.
+                    // Only the car side has a rewriter; the overlay and the tap see both directions.
                     let fwd = match rw {
-                        Some(_) => ov.car(h.ch, plain),
-                        None => ov.phone(h, plain)?,
+                        Some(_) => {
+                            tap.car(&h, plain);
+                            ov.car(h.ch, plain)
+                        }
+                        None => {
+                            tap.phone(&h, plain);
+                            ov.phone(h, plain)?
+                        }
                     };
                     if fwd {
                         put(&mut dst.tls, &mut dst.out, h.ch, h.flags, h.total, plain)?;
@@ -425,6 +448,7 @@ pub async fn run(
     opts: Opts,
     diag: bool,
     codec: Option<Box<dyn Codec>>,
+    guidance: Option<OwnedFd>,
 ) -> Result<()> {
     if diag {
         diag::log_own_cert(certs);
@@ -437,6 +461,7 @@ pub async fn run(
         diag,
     };
     let mut ov = Overlay::new(codec);
+    let mut tap = Tap::new(guidance, diag);
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -481,12 +506,15 @@ pub async fn run(
                 &mut phone,
                 Some(&mut rw),
                 &mut ov,
+                &mut tap,
                 &mut plain,
                 diag,
             )
             .map_err(|e| format!("car: {e}"))?;
-            let p = pump(&mut phone, &mut car, None, &mut ov, &mut plain, diag)
-                .map_err(|e| format!("phone: {e}"))?;
+            let p = pump(
+                &mut phone, &mut car, None, &mut ov, &mut tap, &mut plain, diag,
+            )
+            .map_err(|e| format!("phone: {e}"))?;
             if !(c || p) {
                 break;
             }
@@ -605,12 +633,20 @@ mod tests {
         (0..40_000u32).map(|i| i as u8).collect()
     }
 
+    fn run_proxy(
+        phone: StdStream,
+        car: StdStream,
+        opts: Opts,
+        guidance: Option<OwnedFd>,
+    ) -> Result<()> {
+        crate::run(phone, car, &certs(), opts, true, None, guidance)
+    }
+
     #[test]
     fn session_relays_both_ways() {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy =
-            thread::spawn(move || crate::run(phone, car, &certs(), Opts::default(), false, None));
+        let proxy = thread::spawn(move || run_proxy(phone, car, Opts::default(), None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -652,6 +688,114 @@ mod tests {
         proxy.join().unwrap().unwrap();
     }
 
+    /// The guidance audio still reaches the car as sent, and its PCM also reaches the player.
+    #[test]
+    fn guidance_audio_reaches_car_and_player() {
+        use crate::protos::AudioStreamType::{AUDIO_STREAM_GUIDANCE, AUDIO_STREAM_MEDIA};
+        use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
+        use crate::protos::MediaCodecType::{MEDIA_CODEC_AUDIO_AAC_LC, MEDIA_CODEC_AUDIO_PCM};
+        use crate::protos::{AudioConfiguration, Service, ServiceDiscoveryResponse};
+        use protobuf::Message;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        // The audio sinks of a NavTool head unit, less the AAC media sink.
+        let mut sdr = ServiceDiscoveryResponse::new();
+        for (id, stream, codec) in [
+            (4, AUDIO_STREAM_MEDIA, MEDIA_CODEC_AUDIO_PCM),
+            (6, AUDIO_STREAM_GUIDANCE, MEDIA_CODEC_AUDIO_PCM),
+            (7, AUDIO_STREAM_GUIDANCE, MEDIA_CODEC_AUDIO_AAC_LC),
+        ] {
+            let mut s = Service::new();
+            s.set_id(id);
+            let sink = s.media_sink_service.mut_or_insert_default();
+            sink.set_audio_type(stream);
+            sink.set_available_type(codec);
+            let mut c = AudioConfiguration::new();
+            c.set_sampling_rate(16_000);
+            c.set_number_of_bits(16);
+            c.set_number_of_channels(1);
+            sink.audio_configs.push(c);
+            sdr.services.push(s);
+        }
+        let mut announce = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut announce).unwrap();
+
+        // The player's socket, as the app creates it.
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors, which are owned from here on.
+        let (tx, rx) = unsafe {
+            let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()),
+                0
+            );
+            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        };
+        let packet = move || {
+            let mut b = [0u8; 256];
+            // SAFETY: `rx` is open and `b` is writable for its length.
+            let n = unsafe { libc::recv(rx.as_raw_fd(), b.as_mut_ptr().cast(), b.len(), 0) };
+            b[..usize::try_from(n).unwrap()].to_vec()
+        };
+
+        // Media data messages: id 0, an 8-byte timestamp, then PCM. The second one spans two frames.
+        let whole = [&[0u8; 10][..], &[1, 2, 3, 4]].concat();
+        let head = [&[0u8; 10][..], &[5]].concat();
+        let tail = vec![6, 7, 8];
+        let frames = [
+            (ENCRYPTED | FIRST | LAST, 0, whole),
+            (ENCRYPTED | FIRST, 14, head),
+            (ENCRYPTED | LAST, 0, tail),
+        ];
+
+        let opts = Opts {
+            no_media_sink: true,
+            guidance_on_phone: true,
+            ..Opts::default()
+        };
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        let proxy = thread::spawn(move || run_proxy(phone, car, opts, Some(tx)));
+        let sent = frames.clone();
+        let phone = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            // The phone is offered the PCM guidance sink only.
+            let (h, msg) = p.recv();
+            assert_eq!((h.ch, h.flags), (0, ENCRYPTED | FIRST | LAST));
+            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&msg[2..]).unwrap();
+            assert_eq!(sdr.services.iter().map(|s| s.id()).collect::<Vec<_>>(), [6]);
+            for (flags, total, data) in sent {
+                p.send(6, flags, total, &data);
+            }
+        });
+
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, VERSION_REQ);
+        assert_eq!(c.recv().1, VERSION_RESP);
+        c.handshake();
+        c.send(0, FIRST | LAST, 0, AUTH);
+        c.send(0, ENCRYPTED | FIRST | LAST, 0, &announce);
+        for (flags, total, data) in frames {
+            let (h, got) = c.recv();
+            assert_eq!((h.ch, h.flags, h.total, got), (6, flags, total, data));
+        }
+        // 16 kHz, mono, 16 bits; then the PCM in whole samples.
+        assert_eq!(packet(), [0, 0x80, 0x3e, 0, 0, 1, 0, 16, 0]);
+        assert_eq!(packet(), [1, 1, 2, 3, 4]);
+        assert_eq!(packet(), [1, 5, 6, 7, 8]);
+        phone.join().unwrap();
+        drop(c);
+        proxy.join().unwrap().unwrap();
+        // The session closed its end of the player's socket.
+        assert_eq!(packet(), [0u8; 0]);
+    }
+
     /// A non-zero car AuthResponse.status ends the session with an actionable error, also when ch0 is rewritten.
     #[test]
     fn car_auth_failure_is_reported() {
@@ -665,7 +809,7 @@ mod tests {
     fn auth_failure(opts: Opts) {
         let (car_peer, car) = pair();
         let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None));
+        let proxy = thread::spawn(move || run_proxy(phone, car, opts, None));
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -716,6 +860,7 @@ mod tests {
                 &mut dst,
                 &mut Vec::new(),
                 &mut ov,
+                &mut Tap::new(None, false),
             )
         })
     }
@@ -746,7 +891,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         drop(car_peer);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
+        let err = run_proxy(phone, car, Opts::default(), None).unwrap_err();
         assert_eq!(err.to_string(), "car disconnected during handshake");
     }
 
@@ -755,7 +900,7 @@ mod tests {
         let (car_peer, car) = pair();
         let (_phone_peer, phone) = pair();
         Peer::new(car_peer, tls::client(&certs()).unwrap()).send(0, FIRST | LAST, 0, VERSION_REQ);
-        let err = crate::run(phone, car, &certs(), Opts::default(), false, None).unwrap_err();
+        let err = run_proxy(phone, car, Opts::default(), None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "car disconnected: phone sent no version response"

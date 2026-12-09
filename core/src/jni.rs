@@ -10,7 +10,7 @@ use jni::{jni_sig, jni_str, Env, EnvUnowned, JavaVM};
 use log::{warn, Level, LevelFilter, Log, Metadata, Record};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::net::TcpStream;
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Once;
@@ -197,8 +197,10 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_overlayOutput(
     .resolve::<LogErrorAndDefault>();
 }
 
-/// Runs one session; takes ownership of both fds. Returns null on success, else the error text.
+/// Runs one session; takes ownership of the fds. Returns null on success, else the error text.
+/// `guidance_fd`: socket to the player of the guidance audio copy, or negative for none.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass,
@@ -208,6 +210,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
     dpi: jint,
     flags: jint,
     diag: jint,
+    guidance_fd: jint,
 ) -> JString<'local> {
     init_log();
     // SAFETY: the caller transfers ownership of two open TCP socket fds.
@@ -217,6 +220,8 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
             TcpStream::from_raw_fd(car_fd),
         )
     };
+    // SAFETY: the caller transfers ownership of this open socket fd too, if there is one.
+    let guidance = (guidance_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(guidance_fd) });
     env.with_env(|env| -> jni::errors::Result<_> {
         // App classes resolve only from a Java-initiated call like this one.
         let codec = env
@@ -242,6 +247,7 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_run<'local>(
                     Opts::from_flags(dpi, flags),
                     diag != 0,
                     codec,
+                    guidance,
                 )
                 .map_err(|e| e.to_string())
             }))

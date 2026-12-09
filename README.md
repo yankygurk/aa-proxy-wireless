@@ -4,12 +4,16 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 
 ## This fork
 
-A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/AndreyPavlenko/aa-proxy-wireless) that adds the three audio options listed under Features. The `Personal build` workflow builds the `car-bt-audio` branch and publishes the APK under Releases; the app's updater checks this fork. APKs are signed with the key in `personal-build/keystore.jks`, which is public on purpose so that builds need no repository secrets. Treat them as personal test builds, not as trusted releases.
+A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/AndreyPavlenko/aa-proxy-wireless) that adds the audio options listed under Features. The `Personal build` workflow builds the `car-bt-audio` branch and publishes the APK under Releases; the app's updater checks this fork. APKs are signed with the key in `personal-build/keystore.jks`, which is public on purpose so that builds need no repository secrets. Treat them as personal test builds, not as trusted releases.
 
 ## How it differs from aa-proxy-rs
 
 - **No intermediate device.** The proxy runs directly on the phone; no extra hardware such as a Raspberry Pi is needed.
 - **Wireless only.** The app talks to the head unit wirelessly (Bluetooth and Wi-Fi), not over USB, so only head units with wireless Android Auto are supported.
+
+The fork targets API 36 instead of 37: for apps that target 37, Android 17 silences audio played from the background unless the foreground service was started while the app was visible, and the proxy also starts on its own when the car connects.
+
+With detailed logging on, the log also records what the car's controls send to Android Auto (key codes and touch positions), which is how missing controls are investigated.
 
 ## Requirements
 
@@ -24,8 +28,7 @@ A personal build of [AndreyPavlenko/aa-proxy-wireless](https://github.com/Andrey
 - **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
 - **Developer mode** — enables Android Auto testing and development capabilities.
 - **Media audio on the phone** — removes the head unit's media audio channel, so music plays through the phone's own audio output (for example the car's factory Bluetooth) instead of the head unit.
-- **Navigation voice on the phone** — the same for spoken directions and assistant replies.
-- **System sounds on the phone** — the same for system sounds, so the head unit gets no Android Auto audio at all.
+- **Navigation voice on the phone** — also plays spoken directions and assistant replies through the phone's audio output, next to the media audio. Android Auto disconnects from a head unit that offers no audio channel at all, so the head unit keeps its guidance channel and the proxy plays a copy of that audio on the phone. Works together with the option above.
 - **Hide head unit Bluetooth** — hides the head unit's Bluetooth address from Android Auto, so calls are not tied to the head unit.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.

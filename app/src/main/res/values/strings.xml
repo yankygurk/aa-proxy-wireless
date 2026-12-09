@@ -40,17 +40,15 @@
 	<string name="dev_desc">Enables the Android Auto capabilities for testing and development.</string>
 	<string name="media">Media audio on the phone</string>
 	<string name="media_desc">Removes the head unit\'s media audio channel from Android Auto, so music and other media play through the phone\'s own audio output, such as the car\'s factory Bluetooth, instead of the head unit.</string>
-	<string name="tts">Navigation voice on the phone</string>
-	<string name="tts_desc">Does the same for spoken directions and assistant replies.</string>
-	<string name="sys">System sounds on the phone</string>
-	<string name="sys_desc">Also removes the head unit\'s system sound channel, so the head unit gets no Android Auto audio at all. Try it if spoken directions stay silent.</string>
+	<string name="guidance">Navigation voice on the phone</string>
+	<string name="guidance_desc">Also plays spoken directions and assistant replies through the phone\'s own audio output, so they follow the media audio. The head unit still receives them. Works only together with the option above.</string>
 	<string name="bt">Hide head unit Bluetooth</string>
 	<string name="bt_desc">Hides the head unit\'s Bluetooth address from Android Auto, so it does not tie calls and audio routing to the head unit. Calls then use whichever Bluetooth hands-free device the phone prefers.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
 	<string name="diag">Diagnostics</string>
 	<string name="diag_toggle">Detailed logging</string>
-	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses.</string>
+	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses, and the key presses and touch positions that the car\'s controls send.</string>
 	<string name="diag_bt">For Bluetooth connection problems: Android only lets apps read their own logs, so please also enable Developer options &gt; “Enable Bluetooth HCI snoop log”, turn Bluetooth off and on again, reproduce the problem, then create a bug report with Developer options &gt; “Take bug report”.</string>
 	<string name="share">Share diagnostic report</string>
 	<string name="clear">Clear logs</string>

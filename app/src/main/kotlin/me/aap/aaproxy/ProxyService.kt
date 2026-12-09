@@ -225,6 +225,13 @@ class ProxyService : Service() {
                         if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
                         continue
                     }
+                // The copy of the guidance audio is played here; without a player it only reaches the car
+                val guidance =
+                    if (prefs.guidanceCopy) {
+                        runCatching { GuidancePlayer(this) }.onFailure { Log.w(TAG, "No guidance player", it) }.getOrNull()
+                    } else {
+                        null
+                    }
                 val err =
                     try {
                         status("Running")
@@ -238,8 +245,17 @@ class ProxyService : Service() {
                                 ParcelFileDescriptor.adoptFd(phoneFd).close()
                                 throw e
                             }
-                        Native.run(phoneFd, carFd, certs.path, prefs.dpi, prefs.flags, if (Diag.on) 1 else 0)
+                        Native.run(
+                            phoneFd,
+                            carFd,
+                            certs.path,
+                            prefs.dpi,
+                            prefs.flags,
+                            if (Diag.on) 1 else 0,
+                            guidance?.detachFd() ?: -1,
+                        )
                     } finally {
+                        guidance?.close()
                         closeAll(boot, wifi)
                     }
                 // A used-up server accepts but never answers

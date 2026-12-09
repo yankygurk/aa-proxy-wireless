@@ -3,7 +3,10 @@ agp = "9.5.3"
 android-compileSdk = "37.1"
 android-minSdk = "33"
 android-ndk = "30.0.16248370"
-android-targetSdk = "37"
+# 36, not 37: for apps that target 37, Android 17 silences audio played from the background unless the
+# foreground service was started while the app was visible. The proxy also starts when the car connects, and it
+# plays the guidance audio copy (GuidancePlayer). Targets below 37 keep local network access without a prompt.
+android-targetSdk = "36"
 androidx-activity = "1.13.0"
 composeMultiplatform = "1.13.0"
 kotlin = "2.5.0"

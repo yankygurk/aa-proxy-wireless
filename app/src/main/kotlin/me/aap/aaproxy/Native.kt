@@ -7,9 +7,8 @@ object Native {
     const val FLAG_VIDEO_IN_MOTION = 2
     const val FLAG_DEVELOPER_MODE = 4
     const val FLAG_NO_MEDIA_SINK = 8
-    const val FLAG_NO_TTS_SINK = 16
+    const val FLAG_GUIDANCE_ON_PHONE = 16
     const val FLAG_NO_BLUETOOTH = 32
-    const val FLAG_NO_SYSTEM_SINK = 64
     const val OUT_KEY = 1
     const val OUT_CONFIG = 2
     const val OUT_FAILED = 4
@@ -18,8 +17,9 @@ object Native {
         System.loadLibrary("aaproxy")
     }
 
-    /** Blocks until the session ends. Takes ownership of both fds. Returns null on clean end, else error text.
-     *  diag != 0 enables verbose logging (metadata only) to logcat `AaProxyCore`. */
+    /** Blocks until the session ends. Takes ownership of the fds. Returns null on clean end, else error text.
+     *  diag != 0 enables verbose logging (metadata only) to logcat `AaProxyCore`.
+     *  guidanceFd: the socket of a [GuidancePlayer] for the copy of the guidance audio, or -1 for none. */
     @JvmStatic
     external fun run(
         phoneFd: Int,
@@ -28,6 +28,7 @@ object Native {
         dpi: Int,
         flags: Int,
         diag: Int,
+        guidanceFd: Int,
     ): String?
 
     /** Starts (true) or stops (false) on-demand transcoding in the current and future sessions. */

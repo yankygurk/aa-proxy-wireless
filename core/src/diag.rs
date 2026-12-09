@@ -1,12 +1,24 @@
-//! Diagnostics: X.509 summaries and channel-0 control-message decode.
-//! Metadata only (no payloads, no keys); verbose output is gated behind the diag flag.
+//! Diagnostics: X.509 summaries, control-message and input-message decode.
+//! No media and no keys; verbose output is gated behind the diag flag. With it on, the log includes what the
+//! head unit's input devices report: key codes and touch coordinates.
 
 use crate::protos::ControlMessageType::{
-    MESSAGE_AUTH_COMPLETE, MESSAGE_SERVICE_DISCOVERY_RESPONSE,
+    MESSAGE_AUDIO_FOCUS_NOTIFICATION, MESSAGE_AUDIO_FOCUS_REQUEST, MESSAGE_AUTH_COMPLETE,
+    MESSAGE_NAV_FOCUS_NOTIFICATION, MESSAGE_NAV_FOCUS_REQUEST, MESSAGE_PING_RESPONSE,
+    MESSAGE_SERVICE_DISCOVERY_RESPONSE, MESSAGE_VOICE_SESSION_NOTIFICATION,
 };
-use crate::protos::{AuthResponse, ServiceDiscoveryResponse};
+use crate::protos::InputMessageId::{
+    INPUT_MESSAGE_INPUT_FEEDBACK, INPUT_MESSAGE_INPUT_REPORT, INPUT_MESSAGE_KEY_BINDING_REQUEST,
+    INPUT_MESSAGE_KEY_BINDING_RESPONSE,
+};
+use crate::protos::PointerAction::ACTION_MOVED;
+use crate::protos::{
+    AudioFocusNotification, AudioFocusRequestNotification, AuthResponse, InputFeedback,
+    InputReport, KeyBindingRequest, KeyBindingResponse, NavFocusNotification,
+    NavFocusRequestNotification, ServiceDiscoveryResponse, VoiceSessionNotification,
+};
 use log::info;
-use protobuf::Message;
+use protobuf::{Message, MessageFull};
 use rustls::Connection;
 use std::path::Path;
 
@@ -178,7 +190,25 @@ pub fn tcp_info<T>(_: &T) -> Option<String> {
     None
 }
 
-// --- channel-0 control-message decode ------------------------------------------------------------
+// --- control-message decode ----------------------------------------------------------------------
+
+/// `name` and the text form of `m` on one line.
+fn text(name: &str, m: &impl MessageFull) -> String {
+    format!("{name} {}", protobuf::text_format::print_to_string(m))
+}
+
+/// `name` and the text form of the message of type `M` in `body`, or its first bytes if it does not parse.
+fn show<M: MessageFull>(name: &str, body: &[u8]) -> String {
+    match M::parse_from_bytes(body) {
+        Ok(m) => text(name, &m),
+        Err(e) => garbled(name, &e, body),
+    }
+}
+
+fn garbled(name: &str, e: &protobuf::Error, body: &[u8]) -> String {
+    let head = hex(&body[..body.len().min(32)]);
+    format!("{name} unparseable ({e}), {} bytes: {head}", body.len())
+}
 
 /// Returns the `AuthResponse.status` iff `plain` is a decodable channel-0 AUTH_COMPLETE message.
 pub fn auth_status(plain: &[u8]) -> Option<i32> {
@@ -190,15 +220,35 @@ pub fn auth_status(plain: &[u8]) -> Option<i32> {
         .map(|a| a.status())
 }
 
-/// Logs the type of a channel-0 control message that [auth_status] did not decode.
-pub fn log_control(side: &str, plain: &[u8]) {
-    match be16(plain, 0) {
-        Some(id) => info!("{side}: channel 0 control message type {id}"),
-        None => info!(
-            "{side}: channel 0 message too short ({} bytes)",
+/// Logs a control message of channel `ch` that [auth_status] did not decode: the audio focus, navigation focus
+/// and voice session traffic of channel 0 in full, anything else by its type.
+pub fn log_control(side: &str, ch: u8, plain: &[u8]) {
+    const PING_RESPONSE: u16 = MESSAGE_PING_RESPONSE as u16;
+    const AUDIO_REQUEST: u16 = MESSAGE_AUDIO_FOCUS_REQUEST as u16;
+    const AUDIO_STATE: u16 = MESSAGE_AUDIO_FOCUS_NOTIFICATION as u16;
+    const NAV_REQUEST: u16 = MESSAGE_NAV_FOCUS_REQUEST as u16;
+    const NAV_STATE: u16 = MESSAGE_NAV_FOCUS_NOTIFICATION as u16;
+    const VOICE: u16 = MESSAGE_VOICE_SESSION_NOTIFICATION as u16;
+    let Some(id) = be16(plain, 0) else {
+        info!(
+            "{side}: channel {ch} message too short ({} bytes)",
             plain.len()
-        ),
-    }
+        );
+        return;
+    };
+    let body = &plain[2..];
+    let what = match id {
+        _ if ch != 0 => format!("control message type {id}"),
+        // The answer to a ping; the pings themselves already show once a second.
+        PING_RESPONSE => return,
+        AUDIO_REQUEST => show::<AudioFocusRequestNotification>("AUDIO_FOCUS_REQUEST", body),
+        AUDIO_STATE => show::<AudioFocusNotification>("AUDIO_FOCUS_NOTIFICATION", body),
+        NAV_REQUEST => show::<NavFocusRequestNotification>("NAV_FOCUS_REQUEST", body),
+        NAV_STATE => show::<NavFocusNotification>("NAV_FOCUS_NOTIFICATION", body),
+        VOICE => show::<VoiceSessionNotification>("VOICE_SESSION_NOTIFICATION", body),
+        _ => format!("control message type {id}"),
+    };
+    info!("{side}: channel {ch} {what}");
 }
 
 /// Logs every service of a channel-0 SERVICE_DISCOVERY_RESPONSE (`[msg_id][protobuf]`), one line each.
@@ -223,6 +273,61 @@ pub fn log_sdr(side: &str, plain: &[u8]) {
             }
         }
         Err(e) => info!("{side}: SDR unparseable: {e}"),
+    }
+}
+
+// --- input channel decode ------------------------------------------------------------------------
+
+/// The input source channel that a channel-0 SERVICE_DISCOVERY_RESPONSE announces.
+pub fn input_channel(plain: &[u8]) -> Option<u8> {
+    if be16(plain, 0) != Some(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16) {
+        return None;
+    }
+    let r = ServiceDiscoveryResponse::parse_from_bytes(&plain[2..]).ok()?;
+    let s = r
+        .services
+        .iter()
+        .find(|s| s.input_source_service.is_some())?;
+    u8::try_from(s.id()).ok()
+}
+
+/// One-line text of an input channel message `[msg_id][protobuf]`, and whether it only moves pointers that
+/// are already down. Those arrive in long runs.
+pub fn input_text(plain: &[u8]) -> (String, bool) {
+    const REPORT: u16 = INPUT_MESSAGE_INPUT_REPORT as u16;
+    const BIND: u16 = INPUT_MESSAGE_KEY_BINDING_REQUEST as u16;
+    const BOUND: u16 = INPUT_MESSAGE_KEY_BINDING_RESPONSE as u16;
+    const FEEDBACK: u16 = INPUT_MESSAGE_INPUT_FEEDBACK as u16;
+    let Some(id) = be16(plain, 0) else {
+        return (format!("message too short ({} bytes)", plain.len()), false);
+    };
+    let body = &plain[2..];
+    match id {
+        REPORT => match InputReport::parse_from_bytes(body) {
+            Ok(r) => {
+                let mut touches = [&r.touch_event, &r.touchpad_event]
+                    .into_iter()
+                    .filter_map(|t| t.as_ref())
+                    .peekable();
+                let moved = touches.peek().is_some()
+                    && touches.all(|t| t.action() == ACTION_MOVED)
+                    && r.key_event.is_none()
+                    && r.absolute_event.is_none()
+                    && r.relative_event.is_none();
+                (text("INPUT_REPORT", &r), moved)
+            }
+            Err(e) => (garbled("INPUT_REPORT", &e, body), false),
+        },
+        BIND => (
+            show::<KeyBindingRequest>("KEY_BINDING_REQUEST", body),
+            false,
+        ),
+        BOUND => (
+            show::<KeyBindingResponse>("KEY_BINDING_RESPONSE", body),
+            false,
+        ),
+        FEEDBACK => (show::<InputFeedback>("INPUT_FEEDBACK", body), false),
+        _ => (format!("message type {id} ({} bytes)", body.len()), false),
     }
 }
 
@@ -261,5 +366,139 @@ mod tests {
     #[test]
     fn unparseable_cert_is_reported() {
         assert_eq!(cert_summary(&[1, 2, 3]), "unparseable cert (3 bytes)");
+    }
+
+    fn msg(id: u16, m: &impl Message) -> Vec<u8> {
+        let mut v = id.to_be_bytes().to_vec();
+        m.write_to_vec(&mut v).unwrap();
+        v
+    }
+
+    fn report(f: impl FnOnce(&mut InputReport)) -> Vec<u8> {
+        let mut r = InputReport::new();
+        r.set_timestamp(7);
+        f(&mut r);
+        msg(INPUT_MESSAGE_INPUT_REPORT as u16, &r)
+    }
+
+    fn touch(t: &mut crate::protos::TouchEvent, action: crate::protos::PointerAction) {
+        let mut p = crate::protos::touch_event::Pointer::new();
+        p.set_x(640);
+        p.set_y(360);
+        p.set_pointer_id(0);
+        t.pointer_data.push(p);
+        t.set_action(action);
+    }
+
+    #[test]
+    fn finds_the_input_channel() {
+        use crate::protos::Service;
+        let mut r = ServiceDiscoveryResponse::new();
+        for (id, input) in [(1, false), (2, true), (3, true)] {
+            let mut s = Service::new();
+            s.set_id(id);
+            if input {
+                s.input_source_service
+                    .mut_or_insert_default()
+                    .keycodes_supported
+                    .push(19);
+            } else {
+                s.media_sink_service.mut_or_insert_default();
+            }
+            r.services.push(s);
+        }
+        let sdr = MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16;
+        assert_eq!(input_channel(&msg(sdr, &r)), Some(2));
+        r.services.remove(1);
+        r.services.remove(1);
+        assert_eq!(input_channel(&msg(sdr, &r)), None);
+        assert_eq!(input_channel(&msg(sdr + 1, &r)), None);
+        assert_eq!(input_channel(&[0, 6, 0xff]), None);
+        assert_eq!(input_channel(&[0]), None);
+    }
+
+    #[test]
+    fn input_reports_read_as_text() {
+        use crate::protos::PointerAction::ACTION_DOWN;
+        let (down, moved) = input_text(&report(|r| {
+            touch(r.touch_event.mut_or_insert_default(), ACTION_DOWN)
+        }));
+        assert!(!moved);
+        assert!(
+            down.starts_with("INPUT_REPORT timestamp: 7")
+                && down.contains("x: 640")
+                && down.contains("action: ACTION_DOWN"),
+            "{down}"
+        );
+        let (drag, moved) = input_text(&report(|r| {
+            touch(r.touch_event.mut_or_insert_default(), ACTION_MOVED)
+        }));
+        assert!(moved && drag.contains("action: ACTION_MOVED"), "{drag}");
+        // A move with a key in the same report is not just a move.
+        let (both, moved) = input_text(&report(|r| {
+            touch(r.touchpad_event.mut_or_insert_default(), ACTION_MOVED);
+            let k = &mut r.key_event.mut_or_insert_default().keys;
+            k.push(Default::default());
+            k[0].set_keycode(23);
+            k[0].set_down(true);
+            k[0].set_metastate(0);
+        }));
+        assert!(
+            !moved && both.contains("keycode: 23") && both.contains("down: true"),
+            "{both}"
+        );
+        let (rotary, moved) = input_text(&report(|r| {
+            let d = &mut r.relative_event.mut_or_insert_default().data;
+            d.push(Default::default());
+            d[0].set_keycode(65_536);
+            d[0].set_delta(-1);
+        }));
+        assert!(!moved && rotary.contains("delta: -1"), "{rotary}");
+    }
+
+    #[test]
+    fn other_input_messages_read_as_text() {
+        let mut b = KeyBindingRequest::new();
+        b.keycodes = vec![19, 20, 65_536];
+        let (s, moved) = input_text(&msg(INPUT_MESSAGE_KEY_BINDING_REQUEST as u16, &b));
+        assert!(
+            !moved && s.starts_with("KEY_BINDING_REQUEST") && s.contains("65536"),
+            "{s}"
+        );
+        let report = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
+        let (s, moved) = input_text(&[report[0], report[1], 0xff, 0xff]);
+        assert!(
+            !moved && s.starts_with("INPUT_REPORT unparseable") && s.ends_with("2 bytes: ffff"),
+            "{s}"
+        );
+        assert_eq!(
+            input_text(&[0x12, 0x34, 1, 2, 3]),
+            ("message type 4660 (3 bytes)".into(), false)
+        );
+        assert_eq!(
+            input_text(&[1]),
+            ("message too short (1 bytes)".into(), false)
+        );
+    }
+
+    #[test]
+    fn control_messages_of_any_shape_are_logged() {
+        let mut f = AudioFocusNotification::new();
+        f.set_focus_state(crate::protos::AudioFocusStateType::AUDIO_FOCUS_STATE_GAIN);
+        let state = msg(MESSAGE_AUDIO_FOCUS_NOTIFICATION as u16, &f);
+        assert!(show::<AudioFocusNotification>("X", &state[2..]).contains("AUDIO_FOCUS_STATE_GAIN"));
+        for ch in [0, 3] {
+            log_control("car", ch, &state);
+            for id in [11u16, 12, 13, 14, 17, 18, 19, 255] {
+                log_control("phone", ch, &id.to_be_bytes());
+                log_control(
+                    "phone",
+                    ch,
+                    &[id.to_be_bytes().as_slice(), &[0xff; 3]].concat(),
+                );
+            }
+            log_control("car", ch, &[7]);
+            log_control("car", ch, &[]);
+        }
     }
 }

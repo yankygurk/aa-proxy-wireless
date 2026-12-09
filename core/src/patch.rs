@@ -6,6 +6,7 @@ use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
 use crate::protos::SensorMessageId::SENSOR_MESSAGE_BATCH;
 use crate::protos::SensorType::*;
 use crate::protos::*;
+use crate::tap::{Guidance, Pcm};
 use log::{info, warn};
 use protobuf::Message;
 
@@ -13,9 +14,8 @@ pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NO_MEDIA_SINK: i32 = 8;
-pub const FLAG_NO_TTS_SINK: i32 = 16;
+pub const FLAG_GUIDANCE_ON_PHONE: i32 = 16;
 pub const FLAG_NO_BLUETOOTH: i32 = 32;
-pub const FLAG_NO_SYSTEM_SINK: i32 = 64;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -29,12 +29,11 @@ pub struct Opts {
     pub developer_mode: bool,
     /// Media audio stays on the phone (e.g. on the car's own Bluetooth) instead of going to the head unit.
     pub no_media_sink: bool,
-    /// Same for navigation guidance and assistant speech.
-    pub no_tts_sink: bool,
+    /// Navigation guidance and assistant speech are also played on the phone: the head unit keeps one PCM
+    /// guidance sink, and the relay copies its stream to the app's player (see tap.rs).
+    pub guidance_on_phone: bool,
     /// The head unit's Bluetooth is hidden, so Android Auto does not bind calls and audio routing to it.
     pub no_bluetooth: bool,
-    /// System sounds stay on the phone too, so the head unit gets no Android Auto audio at all.
-    pub no_system_sink: bool,
 }
 
 impl Opts {
@@ -46,9 +45,8 @@ impl Opts {
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
             no_media_sink: flags & FLAG_NO_MEDIA_SINK != 0,
-            no_tts_sink: flags & FLAG_NO_TTS_SINK != 0,
+            guidance_on_phone: flags & FLAG_GUIDANCE_ON_PHONE != 0,
             no_bluetooth: flags & FLAG_NO_BLUETOOTH != 0,
-            no_system_sink: flags & FLAG_NO_SYSTEM_SINK != 0,
         }
     }
 }
@@ -56,11 +54,22 @@ impl Opts {
 pub struct Patcher {
     opts: Opts,
     sensor: Option<u8>,
+    /// The guidance sink to copy, from the last service discovery, until the relay takes it.
+    guidance: Option<Guidance>,
 }
 
 impl Patcher {
     pub fn new(opts: Opts) -> Self {
-        Self { opts, sensor: None }
+        Self {
+            opts,
+            sensor: None,
+            guidance: None,
+        }
+    }
+
+    /// The guidance sink whose stream is to be copied to the phone, once after each service discovery that has one.
+    pub fn take_guidance(&mut self) -> Option<Guidance> {
+        self.guidance.take()
     }
 
     /// True if car->phone messages on `channel` may be patched, so the relay must deliver them reassembled.
@@ -73,9 +82,8 @@ impl Patcher {
                     || o.video_in_motion
                     || o.developer_mode
                     || o.no_media_sink
-                    || o.no_tts_sink
+                    || o.guidance_on_phone
                     || o.no_bluetooth
-                    || o.no_system_sink
             }
             ch => self.sensor == Some(ch),
         }
@@ -92,8 +100,8 @@ impl Patcher {
         let id = u16::from_be_bytes(id);
         match channel {
             0 if id == MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16 => {
-                let (opts, sensor) = (self.opts, &mut self.sensor);
-                apply(msg, |sdr| patch_sdr(opts, sensor, sdr))
+                let (opts, sensor, guidance) = (self.opts, &mut self.sensor, &mut self.guidance);
+                apply(msg, |sdr| patch_sdr(opts, sensor, guidance, sdr))
             }
             ch if ch != 0 && id == SENSOR_MESSAGE_BATCH as u16 => apply(msg, patch_batch),
             _ => Ok(false),
@@ -130,12 +138,42 @@ fn audio(m: &MediaSinkService, t: AudioStreamType) -> bool {
     m.audio_type.is_some() && m.audio_type() == t
 }
 
+/// The audio sink of service `s`, if it is one of stream type `t`.
+fn sink(s: &Service, t: AudioStreamType) -> Option<&MediaSinkService> {
+    s.media_sink_service.as_ref().filter(|m| audio(m, t))
+}
+
+/// The first guidance sink that takes PCM, which is what the relay can copy.
+fn pcm_guidance(sdr: &ServiceDiscoveryResponse) -> Option<Guidance> {
+    sdr.services.iter().find_map(|s| {
+        let m = sink(s, AudioStreamType::AUDIO_STREAM_GUIDANCE)?;
+        if m.available_type() != MediaCodecType::MEDIA_CODEC_AUDIO_PCM || m.audio_configs.is_empty()
+        {
+            return None;
+        }
+        let configs = m.audio_configs.iter().map(|c| Pcm {
+            rate: c.sampling_rate(),
+            bits: c.number_of_bits(),
+            channels: c.number_of_channels(),
+        });
+        Some(Guidance {
+            ch: u8::try_from(s.id()).ok()?,
+            configs: configs.collect(),
+        })
+    })
+}
+
 /// The car's main video sink.
 pub fn main_video(m: &MediaSinkService) -> bool {
     m.display_type() == DisplayType::DISPLAY_TYPE_MAIN && !m.video_configs.is_empty()
 }
 
-fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryResponse) -> bool {
+fn patch_sdr(
+    o: Opts,
+    sensor: &mut Option<u8>,
+    guidance: &mut Option<Guidance>,
+    sdr: &mut ServiceDiscoveryResponse,
+) -> bool {
     let mut changed = false;
 
     if o.dpi > 0 {
@@ -209,34 +247,49 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
         }
     }
 
-    // Removed outright, as OpenAuto and Open Headunit do to leave audio on the phone. aa-proxy-rs relabels the
-    // guidance sink as system audio instead; with that, spoken directions were silent on a NavTool head unit.
-    for (on, t, what) in [
-        (
-            o.no_media_sink,
-            AudioStreamType::AUDIO_STREAM_MEDIA,
-            "media",
-        ),
-        (
-            o.no_tts_sink,
-            AudioStreamType::AUDIO_STREAM_GUIDANCE,
-            "guidance",
-        ),
-        (
-            o.no_system_sink,
-            AudioStreamType::AUDIO_STREAM_SYSTEM_AUDIO,
-            "system",
-        ),
-    ] {
-        if !on {
-            continue;
+    if o.no_media_sink {
+        // Without a media sink Android Auto leaves media on the phone's own output. Without any audio sink it
+        // drops the head unit, so the media sinks go only if another audio sink stays.
+        let media = AudioStreamType::AUDIO_STREAM_MEDIA;
+        let other = |s: &Service| {
+            let m = &s.media_sink_service;
+            m.audio_type.is_some() && !audio(m, media)
+        };
+        if sdr.services.iter().any(other) {
+            let len = sdr.services.len();
+            sdr.services.retain(|s| sink(s, media).is_none());
+            if sdr.services.len() != len {
+                info!("patch: media audio sink removed, that audio stays on the phone");
+                changed = true;
+            }
+        } else if sdr.services.iter().any(|s| sink(s, media).is_some()) {
+            warn!(
+                "patch: media is the car's only audio sink, which Android Auto requires; it stays"
+            );
         }
-        let len = sdr.services.len();
-        sdr.services
-            .retain(|s| !s.media_sink_service.as_ref().is_some_and(|m| audio(m, t)));
-        if sdr.services.len() != len {
-            info!("patch: {what} audio sink removed, that audio stays on the phone");
-            changed = true;
+    }
+
+    if o.guidance_on_phone {
+        // The guidance sink cannot go the same way: left with no audio sink (a NavTool head unit has no
+        // system sink) Android Auto disconnects, and relabelled as system audio, as aa-proxy-rs does it,
+        // the speech was heard nowhere. So one PCM sink stays and the relay copies its stream to the phone;
+        // the other encodings of the stream go, so that the phone has to send PCM.
+        let t = AudioStreamType::AUDIO_STREAM_GUIDANCE;
+        match pcm_guidance(sdr) {
+            Some(g) => {
+                let len = sdr.services.len();
+                sdr.services
+                    .retain(|s| s.id() == i32::from(g.ch) || sink(s, t).is_none());
+                if sdr.services.len() != len {
+                    info!(
+                        "patch: guidance audio limited to the PCM sink on channel {}",
+                        g.ch
+                    );
+                    changed = true;
+                }
+                *guidance = Some(g);
+            }
+            None => warn!("patch: no PCM guidance sink, guidance audio stays on the head unit"),
         }
     }
 
@@ -417,17 +470,18 @@ mod tests {
                 ..Default::default()
             }
         );
-        let audio = FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH | FLAG_NO_SYSTEM_SINK;
+        let audio = FLAG_NO_MEDIA_SINK | FLAG_GUIDANCE_ON_PHONE | FLAG_NO_BLUETOOTH;
         assert_eq!(
             Opts::from_flags(0, audio),
             Opts {
                 no_media_sink: true,
-                no_tts_sink: true,
+                guidance_on_phone: true,
                 no_bluetooth: true,
-                no_system_sink: true,
                 ..Default::default()
             }
         );
+        // The retired system-sink flag is ignored.
+        assert_eq!(Opts::from_flags(0, 64), Opts::default());
     }
 
     #[test]
@@ -581,43 +635,98 @@ mod tests {
     const GUIDANCE: AudioStreamType = AudioStreamType::AUDIO_STREAM_GUIDANCE;
     const SYSTEM: AudioStreamType = AudioStreamType::AUDIO_STREAM_SYSTEM_AUDIO;
     const CAR_BT: &str = "00:11:22:33:44:55";
+    const PCM: MediaCodecType = MediaCodecType::MEDIA_CODEC_AUDIO_PCM;
+    const AAC: MediaCodecType = MediaCodecType::MEDIA_CODEC_AUDIO_AAC_LC;
+    const SPEECH: Pcm = Pcm {
+        rate: 16_000,
+        bits: 16,
+        channels: 1,
+    };
 
-    /// Services: 1 main video, 3 media audio, 4 guidance audio, 5 system audio, 6 Bluetooth.
-    fn audio_sdr() -> Vec<u8> {
+    fn audio_sink(
+        r: &mut ServiceDiscoveryResponse,
+        id: i32,
+        t: AudioStreamType,
+        codec: Option<MediaCodecType>,
+        rates: &[u32],
+    ) {
+        let s = r.services.add();
+        s.set_id(id);
+        let sink = s.media_sink_service.mut_or_insert_default();
+        sink.set_audio_type(t);
+        if let Some(codec) = codec {
+            sink.set_available_type(codec);
+        }
+        for &rate in rates {
+            let c = sink.audio_configs.add();
+            c.set_sampling_rate(rate);
+            c.set_number_of_bits(16);
+            c.set_number_of_channels(if rate == 16_000 { 1 } else { 2 });
+        }
+    }
+
+    /// The services of a head unit; `sinks` are its audio sinks.
+    fn sdr_with(
+        sinks: &[(i32, AudioStreamType, Option<MediaCodecType>, &[u32])],
+    ) -> ServiceDiscoveryResponse {
         let mut r = ServiceDiscoveryResponse::new();
         let video = r.services.add();
         video.set_id(1);
         let sink = video.media_sink_service.mut_or_insert_default();
         sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
         sink.video_configs.add().set_density(160);
-        for (id, t) in [(3, MEDIA), (4, GUIDANCE), (5, SYSTEM)] {
-            let s = r.services.add();
-            s.set_id(id);
-            let sink = s.media_sink_service.mut_or_insert_default();
-            sink.set_audio_type(t);
-            let c = sink.audio_configs.add();
-            c.set_sampling_rate(48_000);
-            c.set_number_of_bits(16);
-            c.set_number_of_channels(2);
+        for &(id, t, codec, rates) in sinks {
+            audio_sink(&mut r, id, t, codec, rates);
         }
         let bt = r.services.add();
-        bt.set_id(6);
+        bt.set_id(9);
         bt.bluetooth_service
             .mut_or_insert_default()
             .set_car_address(CAR_BT.into());
+        r
+    }
+
+    /// Services: 1 main video, 3 media audio, 4 guidance audio (PCM by default), 5 system audio, 9 Bluetooth.
+    fn audio_sdr() -> Vec<u8> {
+        let r = sdr_with(&[
+            (3, MEDIA, Some(PCM), &[48_000]),
+            (4, GUIDANCE, None, &[16_000]),
+            (5, SYSTEM, Some(PCM), &[16_000]),
+        ]);
         frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r)
     }
 
-    fn audio_run(opts: Opts) -> ServiceDiscoveryResponse {
+    /// The audio sinks of a NavTool head unit: media and guidance, each as PCM and as AAC, and no system sink.
+    fn navtool_sdr() -> Vec<u8> {
+        let r = sdr_with(&[
+            (4, MEDIA, Some(PCM), &[48_000]),
+            (5, MEDIA, Some(AAC), &[48_000]),
+            (6, GUIDANCE, Some(PCM), &[16_000]),
+            (7, GUIDANCE, Some(AAC), &[16_000]),
+        ]);
+        frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r)
+    }
+
+    /// Patches `sdr`, which the options must change; also returns the guidance sink to copy.
+    fn patched(opts: Opts, sdr: Vec<u8>) -> (ServiceDiscoveryResponse, Option<Guidance>) {
         let mut p = Patcher::new(opts);
         assert!(p.wants(0));
-        let mut v = audio_sdr();
+        let mut v = sdr;
         assert!(p.car_to_phone(0, &mut v).unwrap());
-        // Already patched: no re-serialize.
+        let guidance = p.take_guidance();
+        assert_eq!(p.take_guidance(), None);
+        // Already patched: no re-serialize, and the same sink to copy.
         let orig = v.clone();
         assert!(!p.car_to_phone(0, &mut v).unwrap());
         assert_eq!(v, orig);
-        parse(&v)
+        assert_eq!(p.take_guidance(), guidance);
+        (parse(&v), guidance)
+    }
+
+    fn audio_run(opts: Opts) -> ServiceDiscoveryResponse {
+        let (r, guidance) = patched(opts, audio_sdr());
+        assert_eq!(guidance.is_some(), opts.guidance_on_phone);
+        r
     }
 
     /// (service id, stream type) of every audio sink.
@@ -639,30 +748,10 @@ mod tests {
             no_media_sink: true,
             ..Default::default()
         });
-        assert_eq!(ids(&r), [1, 4, 5, 6]);
+        assert_eq!(ids(&r), [1, 4, 5, 9]);
         assert_eq!(audio_sinks(&r), [(4, GUIDANCE), (5, SYSTEM)]);
         assert!(main_video(&r.services[0].media_sink_service));
         assert_eq!(r.services[3].bluetooth_service.car_address(), CAR_BT);
-    }
-
-    #[test]
-    fn tts_sink() {
-        let r = audio_run(Opts {
-            no_tts_sink: true,
-            ..Default::default()
-        });
-        assert_eq!(ids(&r), [1, 3, 5, 6]);
-        assert_eq!(audio_sinks(&r), [(3, MEDIA), (5, SYSTEM)]);
-    }
-
-    #[test]
-    fn system_sink() {
-        let r = audio_run(Opts {
-            no_system_sink: true,
-            ..Default::default()
-        });
-        assert_eq!(ids(&r), [1, 3, 4, 6]);
-        assert_eq!(audio_sinks(&r), [(3, MEDIA), (4, GUIDANCE)]);
     }
 
     #[test]
@@ -671,29 +760,125 @@ mod tests {
             no_bluetooth: true,
             ..Default::default()
         });
-        assert_eq!(ids(&r), [1, 3, 4, 5, 6]);
+        assert_eq!(ids(&r), [1, 3, 4, 5, 9]);
         assert!(r.services.iter().all(|s| s.bluetooth_service.is_none()));
         assert_eq!(audio_sinks(&r).len(), 3);
     }
 
     #[test]
+    fn guidance_on_phone() {
+        let opts = Opts {
+            guidance_on_phone: true,
+            ..Default::default()
+        };
+        // The PCM sink stays and is the one to copy; the AAC sink of the same stream goes.
+        let (r, guidance) = patched(opts, navtool_sdr());
+        assert_eq!(ids(&r), [1, 4, 5, 6, 9]);
+        assert_eq!(audio_sinks(&r), [(4, MEDIA), (5, MEDIA), (6, GUIDANCE)]);
+        let speech = Guidance {
+            ch: 6,
+            configs: vec![SPEECH],
+        };
+        assert_eq!(guidance, Some(speech.clone()));
+
+        // A lone PCM guidance sink (PCM is also the default encoding) is copied without changing the SDR.
+        let mut p = Patcher::new(opts);
+        let orig = audio_sdr();
+        let mut v = orig.clone();
+        assert!(!p.car_to_phone(0, &mut v).unwrap());
+        assert_eq!(v, orig);
+        assert_eq!(
+            p.take_guidance(),
+            Some(Guidance {
+                ch: 4,
+                ..speech.clone()
+            })
+        );
+
+        // The sink's configurations are reported in order; PCM after AAC is found too.
+        let r = sdr_with(&[
+            (7, GUIDANCE, Some(AAC), &[16_000]),
+            (6, GUIDANCE, Some(PCM), &[16_000, 48_000]),
+            (8, GUIDANCE, Some(PCM), &[48_000]),
+        ]);
+        let (r, guidance) = patched(opts, frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r));
+        assert_eq!(audio_sinks(&r), [(6, GUIDANCE)]);
+        let wide = Pcm {
+            rate: 48_000,
+            channels: 2,
+            ..SPEECH
+        };
+        assert_eq!(
+            guidance,
+            Some(Guidance {
+                ch: 6,
+                configs: vec![SPEECH, wide]
+            })
+        );
+    }
+
+    #[test]
+    fn guidance_without_pcm_sink_stays_on_the_car() {
+        let opts = Opts {
+            guidance_on_phone: true,
+            ..Default::default()
+        };
+        // AAC only, a PCM sink without configurations, and a service id that is not a channel.
+        let r = sdr_with(&[
+            (7, GUIDANCE, Some(AAC), &[16_000]),
+            (6, GUIDANCE, Some(PCM), &[]),
+            (300, GUIDANCE, Some(PCM), &[16_000]),
+            (4, MEDIA, Some(PCM), &[16_000]),
+        ]);
+        let orig = frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r);
+        let mut p = Patcher::new(opts);
+        let mut v = orig.clone();
+        assert!(!p.car_to_phone(0, &mut v).unwrap());
+        assert_eq!(v, orig);
+        assert_eq!(p.take_guidance(), None);
+    }
+
+    #[test]
     fn audio_all() {
-        let r = audio_run(Opts::from_flags(
+        let all = Opts::from_flags(
             0,
-            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH,
-        ));
-        assert_eq!(ids(&r), [1, 5, 6]);
-        assert_eq!(audio_sinks(&r), [(5, SYSTEM)]);
+            FLAG_NO_MEDIA_SINK | FLAG_GUIDANCE_ON_PHONE | FLAG_NO_BLUETOOTH,
+        );
+        let r = audio_run(all);
+        assert_eq!(ids(&r), [1, 4, 5, 9]);
+        assert_eq!(audio_sinks(&r), [(4, GUIDANCE), (5, SYSTEM)]);
         assert!(r.services.iter().all(|s| s.bluetooth_service.is_none()));
         assert!(main_video(&r.services[0].media_sink_service));
 
-        let r = audio_run(Opts::from_flags(
-            0,
-            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_SYSTEM_SINK,
-        ));
-        assert_eq!(ids(&r), [1, 6]);
-        assert!(audio_sinks(&r).is_empty());
-        assert_eq!(r.services[1].bluetooth_service.car_address(), CAR_BT);
+        // A NavTool head unit is left with its PCM guidance sink: Android Auto needs one audio sink.
+        let (r, guidance) = patched(all, navtool_sdr());
+        assert_eq!(ids(&r), [1, 6, 9]);
+        assert_eq!(audio_sinks(&r), [(6, GUIDANCE)]);
+        assert_eq!(guidance.unwrap().ch, 6);
+        assert!(r.services.iter().all(|s| s.bluetooth_service.is_none()));
+    }
+
+    #[test]
+    fn only_audio_sink_stays() {
+        let opts = Opts {
+            no_media_sink: true,
+            ..Default::default()
+        };
+        // Media alone, as PCM and as AAC: removing both would leave no audio sink.
+        let r = sdr_with(&[
+            (4, MEDIA, Some(PCM), &[48_000]),
+            (5, MEDIA, Some(AAC), &[48_000]),
+        ]);
+        let orig = frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r);
+        let mut p = Patcher::new(opts);
+        let mut v = orig.clone();
+        assert!(!p.car_to_phone(0, &mut v).unwrap());
+        assert_eq!(v, orig);
+
+        // With the guidance sinks next to them, both media sinks go.
+        let (r, guidance) = patched(opts, navtool_sdr());
+        assert_eq!(audio_sinks(&r), [(6, GUIDANCE), (7, GUIDANCE)]);
+        assert_eq!(guidance, None);
     }
 
     #[test]
@@ -701,12 +886,13 @@ mod tests {
         // The base fixture has no audio sinks and no Bluetooth service.
         let mut p = Patcher::new(Opts::from_flags(
             0,
-            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH | FLAG_NO_SYSTEM_SINK,
+            FLAG_NO_MEDIA_SINK | FLAG_GUIDANCE_ON_PHONE | FLAG_NO_BLUETOOTH,
         ));
         assert!(p.wants(0) && !p.wants(SENSOR_CH));
         let orig = sdr();
         let mut v = orig.clone();
         assert!(!p.car_to_phone(0, &mut v).unwrap());
         assert_eq!(v, orig);
+        assert_eq!(p.take_guidance(), None);
     }
 }

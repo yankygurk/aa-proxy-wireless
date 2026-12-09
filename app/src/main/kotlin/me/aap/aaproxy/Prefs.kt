@@ -38,11 +38,13 @@ class Prefs(
     var videoInMotion by flag()
     var developerMode by flag(true)
     var noMediaSink by flag()
-    var noTtsSink by flag()
+    var guidanceOnPhone by flag()
     var noBluetooth by flag()
-    var noSystemSink by flag()
     var diag by flag()
     var autoUpdate by flag()
+
+    /** Guidance audio is copied to the phone only along with the media audio; see [GuidancePlayer] for why. */
+    val guidanceCopy get() = guidanceOnPhone && noMediaSink
 
     val flags: Int
         get() =
@@ -50,9 +52,8 @@ class Prefs(
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
                 (if (noMediaSink) Native.FLAG_NO_MEDIA_SINK else 0) or
-                (if (noTtsSink) Native.FLAG_NO_TTS_SINK else 0) or
-                (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0) or
-                (if (noSystemSink) Native.FLAG_NO_SYSTEM_SINK else 0)
+                (if (guidanceCopy) Native.FLAG_GUIDANCE_ON_PHONE else 0) or
+                (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {
