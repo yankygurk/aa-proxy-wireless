@@ -30,6 +30,7 @@ With detailed logging on, the log also records what the car's controls send to A
 - **Media audio on the phone** — removes the head unit's media audio channel, so music plays through the phone's own audio output (for example the car's factory Bluetooth) instead of the head unit.
 - **Navigation voice on the phone** — also plays spoken directions and assistant replies through the phone's audio output, next to the media audio. Android Auto disconnects from a head unit that offers no audio channel at all, so the head unit keeps its guidance channel and the proxy plays a copy of that audio on the phone. Works together with the option above.
 - **Hide head unit Bluetooth** — hides the head unit's Bluetooth address from Android Auto, so calls are not tied to the head unit.
+- **Steady clicks** — for head units that drive a pointer with a joystick or knob: holds a press to a tap when the pointer slips during the click, so presses are not misread as short swipes. Drags still pass through once the pointer travels past a threshold.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.
 

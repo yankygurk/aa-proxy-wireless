@@ -40,6 +40,7 @@ class Prefs(
     var noMediaSink by flag()
     var guidanceOnPhone by flag()
     var noBluetooth by flag()
+    var steadyClicks by flag()
     var diag by flag()
     var autoUpdate by flag()
 
@@ -53,7 +54,8 @@ class Prefs(
                 (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
                 (if (noMediaSink) Native.FLAG_NO_MEDIA_SINK else 0) or
                 (if (guidanceCopy) Native.FLAG_GUIDANCE_ON_PHONE else 0) or
-                (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0)
+                (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0) or
+                (if (steadyClicks) Native.FLAG_STEADY_CLICKS else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {

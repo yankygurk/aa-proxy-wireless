@@ -11,6 +11,7 @@ mod jni;
 pub mod overlay;
 pub mod patch;
 mod proxy;
+mod steady;
 mod tap;
 mod tls;
 

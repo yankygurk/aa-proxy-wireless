@@ -16,6 +16,7 @@ pub const FLAG_DEVELOPER_MODE: i32 = 4;
 pub const FLAG_NO_MEDIA_SINK: i32 = 8;
 pub const FLAG_GUIDANCE_ON_PHONE: i32 = 16;
 pub const FLAG_NO_BLUETOOTH: i32 = 32;
+pub const FLAG_STEADY_CLICKS: i32 = 64;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -34,6 +35,8 @@ pub struct Opts {
     pub guidance_on_phone: bool,
     /// The head unit's Bluetooth is hidden, so Android Auto does not bind calls and audio routing to it.
     pub no_bluetooth: bool,
+    /// A press on a joystick-driven pointer is a tap even if the pointer slips meanwhile (see steady.rs).
+    pub steady_clicks: bool,
 }
 
 impl Opts {
@@ -47,6 +50,7 @@ impl Opts {
             no_media_sink: flags & FLAG_NO_MEDIA_SINK != 0,
             guidance_on_phone: flags & FLAG_GUIDANCE_ON_PHONE != 0,
             no_bluetooth: flags & FLAG_NO_BLUETOOTH != 0,
+            steady_clicks: flags & FLAG_STEADY_CLICKS != 0,
         }
     }
 }
@@ -480,8 +484,15 @@ mod tests {
                 ..Default::default()
             }
         );
-        // The retired system-sink flag is ignored.
-        assert_eq!(Opts::from_flags(0, 64), Opts::default());
+        assert_eq!(
+            Opts::from_flags(0, FLAG_STEADY_CLICKS),
+            Opts {
+                steady_clicks: true,
+                ..Default::default()
+            }
+        );
+        // Steadying touches needs nothing changed in service discovery.
+        assert!(!Patcher::new(Opts::from_flags(0, FLAG_STEADY_CLICKS)).wants(0));
     }
 
     #[test]

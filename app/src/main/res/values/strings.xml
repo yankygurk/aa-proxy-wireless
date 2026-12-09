@@ -44,6 +44,8 @@
 	<string name="guidance_desc">Also plays spoken directions and assistant replies through the phone\'s own audio output, so they follow the media audio. The head unit still receives them. Works only together with the option above.</string>
 	<string name="bt">Hide head unit Bluetooth</string>
 	<string name="bt_desc">Hides the head unit\'s Bluetooth address from Android Auto, so it does not tie calls and audio routing to the head unit. Calls then use whichever Bluetooth hands-free device the phone prefers.</string>
+	<string name="steady">Steady clicks</string>
+	<string name="steady_desc">For head units with a joystick or knob that moves a pointer: keeps a press a tap even if the pointer slips a little while you click, so presses are not read as small swipes. Turn off if it makes dragging the map harder.</string>
 	<string name="changes_hint">Changes take effect the next time the proxy connects to the car.</string>
 
 	<string name="diag">Diagnostics</string>

@@ -6,7 +6,7 @@
 //! PCM goes to the app, which plays it on the phone's own output next to the media audio.
 
 use crate::diag;
-use crate::frame::{Header, FIRST, LAST};
+use crate::frame::{Header, CONTROL, FIRST, LAST};
 use crate::protos::MediaMessageId::{MEDIA_MESSAGE_DATA, MEDIA_MESSAGE_START, MEDIA_MESSAGE_STOP};
 use crate::protos::Start;
 use log::{info, warn};
@@ -15,8 +15,6 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-/// Frame flag of channel control messages (channel open and the like) on a service channel.
-const CONTROL: u8 = 1 << 2;
 const DATA: u16 = MEDIA_MESSAGE_DATA as u16;
 const START: u16 = MEDIA_MESSAGE_START as u16;
 const STOP: u16 = MEDIA_MESSAGE_STOP as u16;

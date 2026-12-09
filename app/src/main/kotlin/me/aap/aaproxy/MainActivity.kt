@@ -222,6 +222,7 @@ class MainActivity : ComponentActivity() {
                     Toggle(stringResource(R.string.media), stringResource(R.string.media_desc), prefs::noMediaSink)
                     Toggle(stringResource(R.string.guidance), stringResource(R.string.guidance_desc), prefs::guidanceOnPhone)
                     Toggle(stringResource(R.string.bt), stringResource(R.string.bt_desc), prefs::noBluetooth)
+                    Toggle(stringResource(R.string.steady), stringResource(R.string.steady_desc), prefs::steadyClicks)
                     Hint(stringResource(R.string.changes_hint))
                 }
 

@@ -5,6 +5,7 @@ use crate::frame::{self, Header, ENCRYPTED, FIRST, LAST, MASK};
 use crate::overlay::{Codec, Overlay};
 use crate::patch::{Opts, Patcher};
 use crate::protos::ControlMessageType::MESSAGE_ENCAPSULATED_SSL;
+use crate::steady::Steady;
 use crate::tap::Tap;
 use crate::{diag, tls, Result};
 use log::{debug, info, warn};
@@ -153,6 +154,12 @@ impl Side {
     }
 }
 
+/// What sees the relayed frames besides the rewriter and the overlay.
+struct Hooks {
+    tap: Tap,
+    steady: Steady,
+}
+
 /// Delivers car->phone messages reassembled on ch0, the overlay's video channel and channels the patcher wants patched.
 struct Rewriter {
     patcher: Patcher,
@@ -172,7 +179,7 @@ impl Rewriter {
         dst: &mut Connection,
         out: &mut Vec<u8>,
         ov: &mut Overlay,
-        tap: &mut Tap,
+        hooks: &mut Hooks,
     ) -> Result<bool> {
         let first = h.flags & FIRST != 0;
         let mut e = match self.asm.entry(h.ch) {
@@ -213,8 +220,11 @@ impl Rewriter {
             car_control(&msg, self.diag)?;
             if self.diag {
                 diag::log_sdr("car", &msg);
+            }
+            if self.diag || hooks.steady.on() {
                 if let Some(ch) = diag::input_channel(&msg) {
-                    tap.set_input(ch);
+                    hooks.tap.set_input(ch);
+                    hooks.steady.set_input(ch);
                 }
             }
         }
@@ -222,7 +232,7 @@ impl Rewriter {
             diag::log_sdr("patched", &msg);
         }
         if let Some(guidance) = self.patcher.take_guidance() {
-            tap.set_guidance(guidance);
+            hooks.tap.set_guidance(guidance);
         }
         if !ov.car(h.ch, &mut msg) {
             return Ok(true);
@@ -330,7 +340,7 @@ fn pump(
     dst: &mut Side,
     mut rw: Option<&mut Rewriter>,
     ov: &mut Overlay,
-    tap: &mut Tap,
+    hooks: &mut Hooks,
     plain: &mut Vec<u8>,
     diag: bool,
 ) -> Result<bool> {
@@ -403,21 +413,21 @@ fn pump(
                         &mut dst.tls,
                         &mut dst.out,
                         ov,
-                        tap,
+                        hooks,
                     )?,
                     None => false,
                 };
                 if !done {
                     plain.clear();
                     open(&mut src.tls, h.flags, payload, plain)?;
-                    // Only the car side has a rewriter; the overlay and the tap see both directions.
+                    // Only the car side has a rewriter; the overlay and the hooks see both directions.
                     let fwd = match rw {
                         Some(_) => {
-                            tap.car(&h, plain);
-                            ov.car(h.ch, plain)
+                            hooks.tap.car(&h, plain);
+                            hooks.steady.car(&h, plain) && ov.car(h.ch, plain)
                         }
                         None => {
-                            tap.phone(&h, plain);
+                            hooks.tap.phone(&h, plain);
                             ov.phone(h, plain)?
                         }
                     };
@@ -461,7 +471,10 @@ pub async fn run(
         diag,
     };
     let mut ov = Overlay::new(codec);
-    let mut tap = Tap::new(guidance, diag);
+    let mut hooks = Hooks {
+        tap: Tap::new(guidance, diag),
+        steady: Steady::new(opts.steady_clicks, diag),
+    };
     let mut plain = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -506,13 +519,13 @@ pub async fn run(
                 &mut phone,
                 Some(&mut rw),
                 &mut ov,
-                &mut tap,
+                &mut hooks,
                 &mut plain,
                 diag,
             )
             .map_err(|e| format!("car: {e}"))?;
             let p = pump(
-                &mut phone, &mut car, None, &mut ov, &mut tap, &mut plain, diag,
+                &mut phone, &mut car, None, &mut ov, &mut hooks, &mut plain, diag,
             )
             .map_err(|e| format!("phone: {e}"))?;
             if !(c || p) {
@@ -796,6 +809,102 @@ mod tests {
         assert_eq!(packet(), [0u8; 0]);
     }
 
+    /// A press that the car reports with a slip reaches the phone as a tap; the rest of the input is untouched.
+    #[test]
+    fn slipped_press_reaches_the_phone_as_a_tap() {
+        use crate::protos::key_event::Key;
+        use crate::protos::touch_event::Pointer;
+        use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
+        use crate::protos::InputMessageId::INPUT_MESSAGE_INPUT_REPORT;
+        use crate::protos::PointerAction::{self, ACTION_DOWN, ACTION_MOVED, ACTION_UP};
+        use crate::protos::{InputReport, Service, ServiceDiscoveryResponse};
+        use protobuf::Message;
+
+        const INPUT: u8 = 2;
+        let mut sdr = ServiceDiscoveryResponse::new();
+        let mut input = Service::new();
+        input.set_id(INPUT.into());
+        let keys = &mut input.input_source_service.mut_or_insert_default();
+        keys.keycodes_supported.push(19);
+        sdr.services.push(input);
+        let mut announce = (MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16)
+            .to_be_bytes()
+            .to_vec();
+        sdr.write_to_vec(&mut announce).unwrap();
+
+        let report = |f: &dyn Fn(&mut InputReport)| {
+            let mut r = InputReport::new();
+            r.set_timestamp(1);
+            f(&mut r);
+            let mut m = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes().to_vec();
+            r.write_to_vec(&mut m).unwrap();
+            m
+        };
+        let touch = |action: PointerAction, x: u32, y: u32| {
+            report(&|r| {
+                let mut p = Pointer::new();
+                p.set_x(x);
+                p.set_y(y);
+                p.set_pointer_id(0);
+                let t = r.touch_event.mut_or_insert_default();
+                t.pointer_data.push(p);
+                t.set_action(action);
+            })
+        };
+        let key = report(&|r| {
+            let mut k = Key::new();
+            k.set_keycode(4);
+            k.set_down(true);
+            k.set_metastate(0);
+            r.key_event.mut_or_insert_default().keys.push(k);
+        });
+        let down = touch(ACTION_DOWN, 684, 75);
+        let sent = [
+            down.clone(),
+            touch(ACTION_MOVED, 656, 50),
+            touch(ACTION_UP, 656, 50),
+            key.clone(),
+        ];
+        let expected = [down, touch(ACTION_UP, 684, 75), key];
+
+        let opts = Opts {
+            steady_clicks: true,
+            ..Opts::default()
+        };
+        let (car_peer, car) = pair();
+        let (phone_peer, phone) = pair();
+        // Without diagnostics: the input channel has to be found for the option alone.
+        let proxy =
+            thread::spawn(move || crate::run(phone, car, &certs(), opts, false, None, None));
+        let unchanged = announce.clone();
+        let phone = thread::spawn(move || {
+            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
+            assert_eq!(p.recv().1, VERSION_REQ);
+            p.send(0, FIRST | LAST, 0, VERSION_RESP);
+            p.handshake();
+            assert_eq!(p.recv().1, AUTH);
+            assert_eq!(p.recv().1, unchanged);
+            for want in expected {
+                let (h, got) = p.recv();
+                assert_eq!((h.ch, h.flags), (INPUT, ENCRYPTED | FIRST | LAST));
+                assert_eq!(got, want);
+            }
+        });
+
+        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
+        c.send(0, FIRST | LAST, 0, VERSION_REQ);
+        assert_eq!(c.recv().1, VERSION_RESP);
+        c.handshake();
+        c.send(0, FIRST | LAST, 0, AUTH);
+        c.send(0, ENCRYPTED | FIRST | LAST, 0, &announce);
+        for m in &sent {
+            c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, m);
+        }
+        phone.join().unwrap();
+        drop(c);
+        proxy.join().unwrap().unwrap();
+    }
+
     /// A non-zero car AuthResponse.status ends the session with an actionable error, also when ch0 is rewritten.
     #[test]
     fn car_auth_failure_is_reported() {
@@ -860,7 +969,10 @@ mod tests {
                 &mut dst,
                 &mut Vec::new(),
                 &mut ov,
-                &mut Tap::new(None, false),
+                &mut Hooks {
+                    tap: Tap::new(None, false),
+                    steady: Steady::new(false, false),
+                },
             )
         })
     }
