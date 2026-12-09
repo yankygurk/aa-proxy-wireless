@@ -12,6 +12,9 @@ use protobuf::Message;
 pub const FLAG_NO_TAP_RESTRICTION: i32 = 1;
 pub const FLAG_VIDEO_IN_MOTION: i32 = 2;
 pub const FLAG_DEVELOPER_MODE: i32 = 4;
+pub const FLAG_NO_MEDIA_SINK: i32 = 8;
+pub const FLAG_NO_TTS_SINK: i32 = 16;
+pub const FLAG_NO_BLUETOOTH: i32 = 32;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -23,6 +26,12 @@ pub struct Opts {
     pub no_tap_restriction: bool,
     pub video_in_motion: bool,
     pub developer_mode: bool,
+    /// Media audio stays on the phone (e.g. on the car's own Bluetooth) instead of going to the head unit.
+    pub no_media_sink: bool,
+    /// Same for navigation guidance and assistant speech.
+    pub no_tts_sink: bool,
+    /// The head unit's Bluetooth is hidden, so Android Auto does not bind calls and audio routing to it.
+    pub no_bluetooth: bool,
 }
 
 impl Opts {
@@ -33,6 +42,9 @@ impl Opts {
             no_tap_restriction: flags & FLAG_NO_TAP_RESTRICTION != 0,
             video_in_motion: flags & FLAG_VIDEO_IN_MOTION != 0,
             developer_mode: flags & FLAG_DEVELOPER_MODE != 0,
+            no_media_sink: flags & FLAG_NO_MEDIA_SINK != 0,
+            no_tts_sink: flags & FLAG_NO_TTS_SINK != 0,
+            no_bluetooth: flags & FLAG_NO_BLUETOOTH != 0,
         }
     }
 }
@@ -51,7 +63,15 @@ impl Patcher {
     pub fn wants(&self, channel: u8) -> bool {
         let o = self.opts;
         match channel {
-            0 => o.dpi > 0 || o.no_tap_restriction || o.video_in_motion || o.developer_mode,
+            0 => {
+                o.dpi > 0
+                    || o.no_tap_restriction
+                    || o.video_in_motion
+                    || o.developer_mode
+                    || o.no_media_sink
+                    || o.no_tts_sink
+                    || o.no_bluetooth
+            }
             ch => self.sensor == Some(ch),
         }
     }
@@ -98,6 +118,11 @@ fn put<T: PartialEq>(f: &mut Option<T>, v: T) -> bool {
     let changed = f.as_ref() != Some(&v);
     *f = Some(v);
     changed
+}
+
+/// An audio sink of stream type `t`. Video sinks and non-sink services read as the enum default, so the type must be set.
+fn audio(m: &MediaSinkService, t: AudioStreamType) -> bool {
+    m.audio_type.is_some() && m.audio_type() == t
 }
 
 /// The car's main video sink.
@@ -175,6 +200,48 @@ fn patch_sdr(o: Opts, sensor: &mut Option<u8>, sdr: &mut ServiceDiscoveryRespons
         }
         if dev {
             info!("patch: developer mode (make/model = {DHU_MAKE}/{DHU_MODEL})");
+            changed = true;
+        }
+    }
+
+    if o.no_tts_sink {
+        // As in aa-proxy-rs: relabelled, not removed, so the car keeps the channel it expects.
+        for sink in sdr
+            .services
+            .iter_mut()
+            .filter_map(|s| s.media_sink_service.as_mut())
+            .filter(|m| audio(m, AudioStreamType::AUDIO_STREAM_GUIDANCE))
+        {
+            sink.set_audio_type(AudioStreamType::AUDIO_STREAM_SYSTEM_AUDIO);
+            info!(
+                "patch: guidance (TTS) sink relabelled as system audio, speech stays on the phone"
+            );
+            changed = true;
+        }
+    }
+
+    if o.no_media_sink {
+        let len = sdr.services.len();
+        sdr.services.retain(|s| {
+            !s.media_sink_service
+                .as_ref()
+                .is_some_and(|m| audio(m, AudioStreamType::AUDIO_STREAM_MEDIA))
+        });
+        if sdr.services.len() != len {
+            info!("patch: media audio sink removed, media stays on the phone");
+            changed = true;
+        }
+    }
+
+    if o.no_bluetooth {
+        // Payload only, as in aa-proxy-rs (issue #126): the service entry itself stays.
+        for s in sdr
+            .services
+            .iter_mut()
+            .filter(|s| s.bluetooth_service.is_some())
+        {
+            s.bluetooth_service = protobuf::MessageField::none();
+            info!("patch: Bluetooth service hidden from the phone");
             changed = true;
         }
     }
@@ -339,7 +406,18 @@ mod tests {
                 dpi: 160,
                 no_tap_restriction: true,
                 video_in_motion: true,
-                developer_mode: true
+                developer_mode: true,
+                ..Default::default()
+            }
+        );
+        let audio = FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH;
+        assert_eq!(
+            Opts::from_flags(0, audio),
+            Opts {
+                no_media_sink: true,
+                no_tts_sink: true,
+                no_bluetooth: true,
+                ..Default::default()
             }
         );
     }
@@ -489,5 +567,121 @@ mod tests {
         );
         assert_eq!(sensor_types(&r), [SENSOR_GEAR]);
         assert_eq!(r.model(), DHU_MODEL);
+    }
+
+    const MEDIA: AudioStreamType = AudioStreamType::AUDIO_STREAM_MEDIA;
+    const GUIDANCE: AudioStreamType = AudioStreamType::AUDIO_STREAM_GUIDANCE;
+    const SYSTEM: AudioStreamType = AudioStreamType::AUDIO_STREAM_SYSTEM_AUDIO;
+    const CAR_BT: &str = "00:11:22:33:44:55";
+
+    /// Services: 1 main video, 3 media audio, 4 guidance audio, 5 system audio, 6 Bluetooth.
+    fn audio_sdr() -> Vec<u8> {
+        let mut r = ServiceDiscoveryResponse::new();
+        let video = r.services.add();
+        video.set_id(1);
+        let sink = video.media_sink_service.mut_or_insert_default();
+        sink.set_display_type(DisplayType::DISPLAY_TYPE_MAIN);
+        sink.video_configs.add().set_density(160);
+        for (id, t) in [(3, MEDIA), (4, GUIDANCE), (5, SYSTEM)] {
+            let s = r.services.add();
+            s.set_id(id);
+            let sink = s.media_sink_service.mut_or_insert_default();
+            sink.set_audio_type(t);
+            let c = sink.audio_configs.add();
+            c.set_sampling_rate(48_000);
+            c.set_number_of_bits(16);
+            c.set_number_of_channels(2);
+        }
+        let bt = r.services.add();
+        bt.set_id(6);
+        bt.bluetooth_service
+            .mut_or_insert_default()
+            .set_car_address(CAR_BT.into());
+        frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r)
+    }
+
+    fn audio_run(opts: Opts) -> ServiceDiscoveryResponse {
+        let mut p = Patcher::new(opts);
+        assert!(p.wants(0));
+        let mut v = audio_sdr();
+        assert!(p.car_to_phone(0, &mut v).unwrap());
+        // Already patched: no re-serialize.
+        let orig = v.clone();
+        assert!(!p.car_to_phone(0, &mut v).unwrap());
+        assert_eq!(v, orig);
+        parse(&v)
+    }
+
+    /// (service id, stream type) of every audio sink.
+    fn audio_sinks(r: &ServiceDiscoveryResponse) -> Vec<(i32, AudioStreamType)> {
+        r.services
+            .iter()
+            .filter(|s| s.media_sink_service.audio_type.is_some())
+            .map(|s| (s.id(), s.media_sink_service.audio_type()))
+            .collect()
+    }
+
+    fn ids(r: &ServiceDiscoveryResponse) -> Vec<i32> {
+        r.services.iter().map(|s| s.id()).collect()
+    }
+
+    #[test]
+    fn media_sink() {
+        let r = audio_run(Opts {
+            no_media_sink: true,
+            ..Default::default()
+        });
+        assert_eq!(ids(&r), [1, 4, 5, 6]);
+        assert_eq!(audio_sinks(&r), [(4, GUIDANCE), (5, SYSTEM)]);
+        assert!(main_video(&r.services[0].media_sink_service));
+        assert_eq!(r.services[3].bluetooth_service.car_address(), CAR_BT);
+    }
+
+    #[test]
+    fn tts_sink() {
+        let r = audio_run(Opts {
+            no_tts_sink: true,
+            ..Default::default()
+        });
+        assert_eq!(ids(&r), [1, 3, 4, 5, 6]);
+        assert_eq!(audio_sinks(&r), [(3, MEDIA), (4, SYSTEM), (5, SYSTEM)]);
+        assert_eq!(r.services[2].media_sink_service.audio_configs.len(), 1);
+    }
+
+    #[test]
+    fn bluetooth() {
+        let r = audio_run(Opts {
+            no_bluetooth: true,
+            ..Default::default()
+        });
+        assert_eq!(ids(&r), [1, 3, 4, 5, 6]);
+        assert!(r.services.iter().all(|s| s.bluetooth_service.is_none()));
+        assert_eq!(audio_sinks(&r).len(), 3);
+    }
+
+    #[test]
+    fn audio_all() {
+        let r = audio_run(Opts::from_flags(
+            0,
+            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH,
+        ));
+        assert_eq!(ids(&r), [1, 4, 5, 6]);
+        assert_eq!(audio_sinks(&r), [(4, SYSTEM), (5, SYSTEM)]);
+        assert!(r.services.iter().all(|s| s.bluetooth_service.is_none()));
+        assert!(main_video(&r.services[0].media_sink_service));
+    }
+
+    #[test]
+    fn audio_without_sinks_is_noop() {
+        // The base fixture has no audio sinks and no Bluetooth service.
+        let mut p = Patcher::new(Opts::from_flags(
+            0,
+            FLAG_NO_MEDIA_SINK | FLAG_NO_TTS_SINK | FLAG_NO_BLUETOOTH,
+        ));
+        assert!(p.wants(0) && !p.wants(SENSOR_CH));
+        let orig = sdr();
+        let mut v = orig.clone();
+        assert!(!p.car_to_phone(0, &mut v).unwrap());
+        assert_eq!(v, orig);
     }
 }

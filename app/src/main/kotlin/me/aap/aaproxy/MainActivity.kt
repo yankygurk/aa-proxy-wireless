@@ -219,6 +219,9 @@ class MainActivity : ComponentActivity() {
                     Toggle(stringResource(R.string.no_tap), stringResource(R.string.no_tap_desc), prefs::noTapRestriction)
                     Toggle(stringResource(R.string.video), stringResource(R.string.video_desc), prefs::videoInMotion)
                     Toggle(stringResource(R.string.dev), stringResource(R.string.dev_desc), prefs::developerMode)
+                    Toggle(stringResource(R.string.media), stringResource(R.string.media_desc), prefs::noMediaSink)
+                    Toggle(stringResource(R.string.tts), stringResource(R.string.tts_desc), prefs::noTtsSink)
+                    Toggle(stringResource(R.string.bt), stringResource(R.string.bt_desc), prefs::noBluetooth)
                     Hint(stringResource(R.string.changes_hint))
                 }
 

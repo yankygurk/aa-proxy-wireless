@@ -19,6 +19,9 @@ An Android port of [aa-proxy-rs](https://github.com/aa-proxy/aa-proxy-rs). Many 
 - **No tap restriction** — hides vehicle speed from Android Auto so tap and scroll limits are not triggered while driving.
 - **Video in motion** — hides vehicle motion sensors from Android Auto so video can play while driving. *Warning: watching video while driving is dangerous and may be illegal; the driver is solely responsible.*
 - **Developer mode** — enables Android Auto testing and development capabilities.
+- **Media audio on the phone** — removes the head unit's media audio channel, so music plays through the phone's own audio output (for example the car's factory Bluetooth) instead of the head unit.
+- **Navigation voice on the phone** — the same for spoken directions and assistant replies.
+- **Hide head unit Bluetooth** — hides the head unit's Bluetooth address from Android Auto, so calls are not tied to the head unit.
 - **On-screen notifications API** — allows other apps to draw overlay bitmaps on the car screen.
 - **Automatic updates** — optional daily check against GitHub Releases.
 

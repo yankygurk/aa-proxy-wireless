@@ -37,6 +37,9 @@ class Prefs(
     var noTapRestriction by flag()
     var videoInMotion by flag()
     var developerMode by flag(true)
+    var noMediaSink by flag()
+    var noTtsSink by flag()
+    var noBluetooth by flag()
     var diag by flag()
     var autoUpdate by flag()
 
@@ -44,7 +47,10 @@ class Prefs(
         get() =
             (if (noTapRestriction) Native.FLAG_NO_TAP_RESTRICTION else 0) or
                 (if (videoInMotion) Native.FLAG_VIDEO_IN_MOTION else 0) or
-                (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0)
+                (if (developerMode) Native.FLAG_DEVELOPER_MODE else 0) or
+                (if (noMediaSink) Native.FLAG_NO_MEDIA_SINK else 0) or
+                (if (noTtsSink) Native.FLAG_NO_TTS_SINK else 0) or
+                (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {
