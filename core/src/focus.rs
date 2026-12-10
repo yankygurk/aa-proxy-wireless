@@ -7,7 +7,8 @@
 //!
 //! - commands from the app ([command]: a test pad, the car's track buttons heard over Bluetooth) become key and
 //!   rotary reports for the phone;
-//! - with `tracks`, next/previous track keys that the car itself reports become rotary steps;
+//! - with `tracks`, the next and previous track keys that the car itself reports become the select key and
+//!   the back key, or with `knob` rotary steps: a car may send them from a knob that is turned;
 //! - with `select`, a press from the car that is meant for the highlight becomes a press of the select key, so
 //!   the car's click activates the highlighted item instead of whatever is under its pointer.
 //!
@@ -54,6 +55,7 @@ const LEFT: u32 = KeyCode::KEYCODE_DPAD_LEFT as u32;
 const RIGHT: u32 = KeyCode::KEYCODE_DPAD_RIGHT as u32;
 const CENTER: u32 = KeyCode::KEYCODE_DPAD_CENTER as u32;
 const ENTER: u32 = KeyCode::KEYCODE_ENTER as u32;
+const BACK: u32 = KeyCode::KEYCODE_BACK as u32;
 const NEXT: u32 = KeyCode::KEYCODE_MEDIA_NEXT as u32;
 const PREVIOUS: u32 = KeyCode::KEYCODE_MEDIA_PREVIOUS as u32;
 const UP_LEFT: u32 = KeyCode::KEYCODE_DPAD_UP_LEFT as u32;
@@ -222,8 +224,10 @@ impl Clock {
 pub(crate) struct Opts {
     /// A press meant for the highlight selects the highlighted item.
     pub select: bool,
-    /// The car's next/previous track keys move the highlight.
+    /// The car's next and previous track keys stand for select and back.
     pub tracks: bool,
+    /// With `tracks`: they move the highlight instead.
+    pub knob: bool,
 }
 
 /// A report for the phone.
@@ -513,10 +517,24 @@ impl Focus {
                 PREVIOUS => -1,
                 _ => 0,
             };
-            if steps != 0 {
+            if steps != 0 && self.opts.knob {
                 if k.down() {
                     self.step(steps, now);
                 }
+                return false;
+            }
+            // The key goes on as the one it stands for, pressed and released as it was. A key that the car
+            // did not announce cannot stand in, so the track key stays what it is.
+            let stands_for = match steps {
+                0 => None,
+                1 => select_key(&self.keys),
+                _ => Some(BACK).filter(|k| self.keys.contains(k)),
+            };
+            if let Some(code) = stands_for {
+                if self.diag && k.down() {
+                    info!("focus: track key {} sent as key {code}", k.keycode());
+                }
+                self.key(code, k.down(), now);
                 return false;
             }
         }
@@ -740,7 +758,7 @@ mod tests {
             Self::new(
                 Opts {
                     select: true,
-                    tracks: false,
+                    ..Opts::default()
                 },
                 &ALL,
             )
@@ -1046,7 +1064,7 @@ mod tests {
         let mut t = T::new(
             Opts {
                 select: true,
-                tracks: false,
+                ..Opts::default()
             },
             &[UP, DOWN, ROTARY],
         );
@@ -1056,7 +1074,7 @@ mod tests {
         let mut t = T::new(
             Opts {
                 select: true,
-                tracks: false,
+                ..Opts::default()
             },
             &[ENTER, ROTARY],
         );
@@ -1302,12 +1320,61 @@ mod tests {
     }
 
     #[test]
-    fn track_keys_turn_into_steps() {
+    fn track_keys_select_and_go_back() {
         let tracks = Opts {
             select: true,
             tracks: true,
+            knob: false,
         };
-        let mut t = T::new(tracks, &[NEXT, PREVIOUS, CENTER, ROTARY]);
+        let mut t = T::new(tracks, &[BACK, NEXT, PREVIOUS, CENTER, ROTARY]);
+        for (key, down) in [
+            (NEXT, true),
+            (NEXT, false),
+            (PREVIOUS, true),
+            (PREVIOUS, false),
+        ] {
+            assert!(!t.car(&car_key(key, down)));
+        }
+        assert_eq!(
+            t.f.take().iter().map(said).collect::<Vec<_>>(),
+            [
+                ("key", CENTER, 1),
+                ("key", CENTER, 0),
+                ("key", BACK, 1),
+                ("key", BACK, 0)
+            ]
+        );
+        // Neither moves the highlight, so the car's press stays the touch it is.
+        assert!(!t.f.armed);
+        assert!(!t.selected(10, 10));
+        // Other keys pass.
+        assert!(t.car(&car_key(85, true)));
+        // Enter selects where there is no D-pad centre.
+        let mut t = T::new(tracks, &[BACK, NEXT, PREVIOUS, ENTER]);
+        assert!(!t.car(&car_key(NEXT, true)));
+        assert_eq!(
+            t.f.take().iter().map(said).collect::<Vec<_>>(),
+            [("key", ENTER, 1)]
+        );
+        // A key the car did not announce cannot stand in: the track key stays what it is.
+        let mut t = T::new(tracks, &[NEXT, PREVIOUS, ROTARY]);
+        assert!(t.car(&car_key(NEXT, true)));
+        assert!(t.car(&car_key(PREVIOUS, true)));
+        assert!(t.f.take().is_empty());
+        // Without the option the track keys pass.
+        let mut t = T::select();
+        assert!(t.car(&car_key(NEXT, true)));
+        assert!(t.f.take().is_empty() && !t.f.armed);
+    }
+
+    #[test]
+    fn track_keys_turn_into_steps_as_a_knob() {
+        let knob = Opts {
+            select: true,
+            tracks: true,
+            knob: true,
+        };
+        let mut t = T::new(knob, &[BACK, NEXT, PREVIOUS, CENTER, ROTARY]);
         assert!(!t.car(&car_key(NEXT, true)));
         assert!(!t.car(&car_key(NEXT, false)));
         assert!(!t.car(&car_key(PREVIOUS, true)));
@@ -1316,9 +1383,15 @@ mod tests {
             [("rotary", ROTARY, 1), ("rotary", ROTARY, -1)]
         );
         assert!(t.selected(10, 10));
-        // Other keys pass; so do the track keys without the option.
+        // Other keys pass.
         assert!(t.car(&car_key(85, true)));
-        let mut t = T::select();
+        // The knob is a way to use the track keys: without them it changes nothing.
+        let alone = Opts {
+            select: true,
+            tracks: false,
+            knob: true,
+        };
+        let mut t = T::new(alone, &ALL);
         assert!(t.car(&car_key(NEXT, true)));
         assert!(t.f.take().is_empty() && !t.f.armed);
     }

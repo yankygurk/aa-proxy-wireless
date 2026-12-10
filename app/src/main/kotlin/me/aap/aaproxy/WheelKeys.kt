@@ -17,37 +17,47 @@ import android.view.KeyEvent
 import java.io.Closeable
 
 /**
- * Hears the car's track buttons over Bluetooth and turns them into focus moves for Android Auto (see focus.rs).
+ * Hears the car's track buttons over Bluetooth and turns them into keys for Android Auto (see focus.rs).
  *
  * With the phone's media audio on the car's own Bluetooth, the car's next/previous track controls (steering
  * wheel, radio panel) reach the phone as media keys. Android hands media keys to the media session of the app
  * that started playing most recently. So this holds a session and a silent stream, and restarts the stream
  * whenever another player starts or stops, which keeps it the most recent one.
  *
- * Experimental. While it runs, the music app does not get the car's track and play/pause buttons. Next and
- * previous move the highlight; holding them (the car then sends fast forward and rewind) selects the highlighted
- * item or goes back.
+ * Experimental. While it runs, the music app does not get the car's track and play/pause buttons. Next selects
+ * the highlighted item and previous goes back; a held button, for which the car sends fast forward or rewind,
+ * does the same. As a [knob], for a car whose radio sends next and previous from a knob that is turned, they
+ * move the highlight instead, and only the held buttons select and go back.
  */
 class WheelKeys(
     ctx: Context,
+    private val knob: Boolean,
 ) : Closeable {
-    private companion object {
+    companion object {
         // The silent stream stays paused this long when it is restarted, so that the restart is noticed
-        const val GAP_MS = 250L
+        private const val GAP_MS = 250L
 
         // Changes of the playback state this soon after a restart are the restart's own
-        const val OWN_MS = 700L
+        private const val OWN_MS = 700L
 
         // A restart this often regardless, in case a change was missed
-        const val RENEW_MS = 15_000L
+        private const val RENEW_MS = 15_000L
 
         // A held button repeats its key; one hold is one action
-        const val HOLD_MS = 3_000L
-        const val RATE = 8_000
-        const val ACTIONS =
+        private const val HOLD_MS = 3_000L
+
+        // A car may send the track key before the key of a hold: both within this time are one press
+        private const val SAME_MS = 1_500L
+        private const val RATE = 8_000
+        private const val ACTIONS =
             PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
                 PlaybackState.ACTION_STOP or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
                 PlaybackState.ACTION_FAST_FORWARD or PlaybackState.ACTION_REWIND
+
+        /** The listener of the running session, for the diagnostic report. */
+        @Volatile
+        var current: WheelKeys? = null
+            private set
     }
 
     private val app = ctx.applicationContext
@@ -61,15 +71,25 @@ class WheelKeys(
     private var track: AudioTrack? = null
     private var restarted = 0L
     private val held = HashMap<Int, Long>()
+    private val acted = HashMap<Int, Long>()
+
+    @Volatile private var heard = 0
 
     private val keys =
         object : MediaSession.Callback() {
             override fun onMediaButtonEvent(intent: Intent): Boolean {
                 val e = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java) ?: return false
                 val down = e.action == KeyEvent.ACTION_DOWN
-                Log.i(TAG, "Wheel keys: ${KeyEvent.keyCodeToString(e.keyCode)} ${if (down) "down" else "up"}")
-                if (down) pressed(e.keyCode) else held.remove(e.keyCode)
-                // Taken: nothing else is to act on the car's buttons while they steer the highlight
+                // Keys that Android makes itself, as it does for the car's buttons over Bluetooth, name no device of their own
+                val from = e.device?.name ?: "no input device"
+                Signals.log("wheel", "${Signals.keyName(e.keyCode)} ${if (down) "down" else "up"} (from $from)")
+                if (down) {
+                    heard++
+                    pressed(e.keyCode)
+                } else {
+                    held.remove(e.keyCode)
+                }
+                // Taken: nothing else is to act on the car's buttons while they steer Android Auto
                 return true
             }
         }
@@ -91,12 +111,21 @@ class WheelKeys(
         }
 
     init {
+        current = this
         handler.post(::start)
     }
 
     override fun close() {
         closed = true
+        if (current === this) current = null
         handler.post(::stop)
+    }
+
+    /** For the diagnostic report: whether the session and the silent stream are up, and how many keys came. */
+    fun state(): String {
+        val up = if (session?.isActive == true) "active" else "not active"
+        val playing = if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) "playing" else "not playing"
+        return "${if (knob) "knob" else "buttons"} mode, session $up, silent stream $playing, $heard key presses heard"
     }
 
     private fun start() {
@@ -117,7 +146,7 @@ class WheelKeys(
             restarted = SystemClock.elapsedRealtime()
             audio.registerAudioPlaybackCallback(playback, handler)
             handler.postDelayed(renew, RENEW_MS)
-            Log.i(TAG, "Wheel keys: listening for the car's track buttons")
+            Log.i(TAG, "Wheel keys: listening for the car's track buttons, ${if (knob) "as a knob" else "as select and back"}")
         } catch (e: Exception) {
             Log.w(TAG, "Wheel keys unavailable", e)
             stop()
@@ -173,20 +202,34 @@ class WheelKeys(
     private fun pressed(code: Int) {
         val now = SystemClock.elapsedRealtime()
         val before = held.put(code, now)
+        // The key of a held button repeats while the button is down
+        val repeated = before != null && now - before <= HOLD_MS
         when (code) {
-            KeyEvent.KEYCODE_MEDIA_NEXT -> step(1)
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> step(-1)
-            // Held: the key repeats while the button is down
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (before == null || now - before > HOLD_MS) key(KeyEvent.KEYCODE_DPAD_CENTER)
-            KeyEvent.KEYCODE_MEDIA_REWIND -> if (before == null || now - before > HOLD_MS) key(KeyEvent.KEYCODE_BACK)
+            KeyEvent.KEYCODE_MEDIA_NEXT -> if (knob) step(1) else key(KeyEvent.KEYCODE_DPAD_CENTER, now)
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> if (knob) step(-1) else key(KeyEvent.KEYCODE_BACK, now)
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (!repeated && !just(KeyEvent.KEYCODE_DPAD_CENTER, now)) key(KeyEvent.KEYCODE_DPAD_CENTER, now)
+            KeyEvent.KEYCODE_MEDIA_REWIND -> if (!repeated && !just(KeyEvent.KEYCODE_BACK, now)) key(KeyEvent.KEYCODE_BACK, now)
         }
+    }
+
+    /** Whether the key was sent to Android Auto a moment ago: the same press of a button, then. */
+    private fun just(
+        code: Int,
+        now: Long,
+    ): Boolean {
+        val at = acted[code] ?: return false
+        return now - at < SAME_MS
     }
 
     private fun step(steps: Int) {
         if (!Native.input(Native.INPUT_ROTARY, 0, steps)) Log.i(TAG, "Wheel keys: no session took the step")
     }
 
-    private fun key(code: Int) {
+    private fun key(
+        code: Int,
+        now: Long,
+    ) {
+        acted[code] = now
         if (!Native.input(Native.INPUT_KEY, code, 0)) Log.i(TAG, "Wheel keys: no session took the key")
     }
 }

@@ -12,6 +12,7 @@ object Native {
     const val FLAG_STEADY_CLICKS = 64
     const val FLAG_FOCUS_SELECT = 128
     const val FLAG_TRACK_FOCUS = 256
+    const val FLAG_TRACK_KNOB = 512
     const val INPUT_KEY = 0
     const val INPUT_ROTARY = 1
     const val OUT_KEY = 1
@@ -45,6 +46,10 @@ object Native {
         code: Int,
         value: Int,
     ): Boolean
+
+    /** Turns the detailed log of the relayed traffic on or off, also for a session that is already running. */
+    @JvmStatic
+    external fun diag(on: Boolean)
 
     /** Starts (true) or stops (false) on-demand transcoding in the current and future sessions. */
     @JvmStatic

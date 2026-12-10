@@ -223,11 +223,15 @@ impl Rewriter {
             if self.diag {
                 diag::log_sdr("car", &msg);
             }
+            if let Some(kinds) = diag::services(&msg) {
+                hooks.tap.set_services(kinds);
+            }
             if let Some((ch, keys)) = focus::announced(&msg) {
-                hooks.tap.set_input(ch);
                 hooks.steady.set_input(ch);
                 hooks.focus.set_input(ch, keys);
             }
+        } else {
+            hooks.tap.car_whole(h.ch, flags, &msg);
         }
         if self.patcher.car_to_phone(h.ch, &mut msg)? && self.diag && h.ch == 0 {
             diag::log_sdr("patched", &msg);
@@ -511,6 +515,7 @@ pub async fn run(
             focus::Opts {
                 select: opts.focus_select,
                 tracks: opts.track_focus,
+                knob: opts.track_knob,
             },
             diag,
         ),

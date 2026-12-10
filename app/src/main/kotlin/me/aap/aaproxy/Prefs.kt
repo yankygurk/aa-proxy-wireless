@@ -43,8 +43,12 @@ class Prefs(
     var steadyClicks by flag()
     var focusSelect by flag(true)
     var trackFocus by flag()
+    var trackKnob by flag()
     var diag by flag()
     var autoUpdate by flag()
+
+    /** The head unit's ports were all tried once (see [Probe]). */
+    var portsScanned by flag()
 
     /** Guidance audio is copied to the phone only along with the media audio; see [GuidancePlayer] for why. */
     val guidanceCopy get() = guidanceOnPhone && noMediaSink
@@ -59,7 +63,8 @@ class Prefs(
                 (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0) or
                 (if (steadyClicks) Native.FLAG_STEADY_CLICKS else 0) or
                 (if (focusSelect) Native.FLAG_FOCUS_SELECT else 0) or
-                (if (trackFocus) Native.FLAG_TRACK_FOCUS else 0)
+                (if (trackFocus) Native.FLAG_TRACK_FOCUS else 0) or
+                (if (trackFocus && trackKnob) Native.FLAG_TRACK_KNOB else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {

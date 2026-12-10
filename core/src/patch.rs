@@ -19,6 +19,7 @@ pub const FLAG_NO_BLUETOOTH: i32 = 32;
 pub const FLAG_STEADY_CLICKS: i32 = 64;
 pub const FLAG_FOCUS_SELECT: i32 = 128;
 pub const FLAG_TRACK_FOCUS: i32 = 256;
+pub const FLAG_TRACK_KNOB: i32 = 512;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -41,8 +42,10 @@ pub struct Opts {
     pub steady_clicks: bool,
     /// While Android Auto's highlight is in use, the car's press selects the highlighted item (see focus.rs).
     pub focus_select: bool,
-    /// The car's next/previous track keys move the highlight (see focus.rs).
+    /// The car's next and previous track keys select the highlighted item and go back (see focus.rs).
     pub track_focus: bool,
+    /// With `track_focus`: they move the highlight instead, for a car that sends them from a knob.
+    pub track_knob: bool,
 }
 
 impl Opts {
@@ -59,6 +62,7 @@ impl Opts {
             steady_clicks: flags & FLAG_STEADY_CLICKS != 0,
             focus_select: flags & FLAG_FOCUS_SELECT != 0,
             track_focus: flags & FLAG_TRACK_FOCUS != 0,
+            track_knob: flags & FLAG_TRACK_KNOB != 0,
         }
     }
 }
@@ -499,13 +503,14 @@ mod tests {
                 ..Default::default()
             }
         );
-        let input = FLAG_STEADY_CLICKS | FLAG_FOCUS_SELECT | FLAG_TRACK_FOCUS;
+        let input = FLAG_STEADY_CLICKS | FLAG_FOCUS_SELECT | FLAG_TRACK_FOCUS | FLAG_TRACK_KNOB;
         assert_eq!(
             Opts::from_flags(0, input),
             Opts {
                 steady_clicks: true,
                 focus_select: true,
                 track_focus: true,
+                track_knob: true,
                 ..Default::default()
             }
         );

@@ -11,10 +11,6 @@ import android.net.Network
 import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
-import android.view.InputDevice
-import android.view.InputEvent
-import android.view.KeyEvent
-import android.view.MotionEvent
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -31,9 +27,10 @@ import java.util.concurrent.atomic.AtomicReference
  * (only taps), so the only way to reach it in software is some other interface the unit exposes. This looks for
  * one.
  *
- * Everything here is read-only: a TCP connect, at most one HTTP GET, and a Bluetooth SDP query. Nothing is sent
- * that changes the unit. It runs once per session and only with detailed logging on; the findings go to the log,
- * so they travel in the diagnostic report.
+ * Everything here is read-only: a TCP connect, at most one HTTP GET, a request for the description of an AirPlay
+ * server, and a Bluetooth SDP query. Nothing is sent that changes the unit. It runs once per session and only
+ * with detailed logging on; the findings go to the log, so they travel in the diagnostic report. The first scan
+ * tries every port, which takes a few minutes; later ones only the usual ports.
  */
 object Probe {
     // Ports worth a look on a small Linux media box besides Android Auto's own: shells, web and debug UIs,
@@ -49,6 +46,10 @@ object Probe {
     private const val READ_MS = 700
     private const val SETTLE_MS = 3_000L
     private const val BUDGET_MS = 60_000L
+    private const val BUDGET_ALL_MS = 300_000L
+
+    // Wireless CarPlay runs on an AirPlay server, which describes itself when asked
+    private const val AIRPLAY_PORT = 7000
 
     // The leading 8 hex digits of a Bluetooth service UUID -> a readable name, for the well-known ones.
     private val SERVICES =
@@ -113,7 +114,13 @@ object Probe {
         if (net == null) {
             Log.i(TAG, "Probe: car Wi-Fi is gone, skipping the port scan")
         } else {
-            ports(net, ip)
+            val prefs = Prefs(ctx)
+            // Every port once: a unit may keep a service on a port that nobody would guess
+            val all = !prefs.portsScanned
+            val (open, complete) = ports(net, ip, all)
+            // Cut short, as by the end of the session, it is tried again the next time
+            if (all && complete) prefs.portsScanned = true
+            if (AIRPLAY_PORT in open) airplay(net, ip)
         }
         Log.i(TAG, "Probe: done")
     }
@@ -130,81 +137,13 @@ object Probe {
         Log.i(TAG, "Probe: phone $addrs on ${lp.interfaceName}, gateway $gw")
     }
 
-    // --- Input devices: what the head unit's Bluetooth HID is, and what it sends ---------------------
+    // --- Input devices: what the head unit's Bluetooth input link is ----------------------------------
 
-    private val SOURCES =
-        listOf(
-            InputDevice.SOURCE_KEYBOARD to "keyboard",
-            InputDevice.SOURCE_DPAD to "dpad",
-            InputDevice.SOURCE_GAMEPAD to "gamepad",
-            InputDevice.SOURCE_TOUCHSCREEN to "touchscreen",
-            InputDevice.SOURCE_MOUSE to "mouse",
-            InputDevice.SOURCE_MOUSE_RELATIVE to "relative mouse",
-            InputDevice.SOURCE_TOUCHPAD to "touchpad",
-            InputDevice.SOURCE_JOYSTICK to "joystick",
-            InputDevice.SOURCE_ROTARY_ENCODER to "rotary encoder",
-        )
-    private val KEYS =
-        intArrayOf(
-            KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN,
-            KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT,
-            KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER,
-            KeyEvent.KEYCODE_BACK,
-            KeyEvent.KEYCODE_HOME,
-            KeyEvent.KEYCODE_MEDIA_NEXT,
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-        )
-
-    @Volatile private var lastMove = 0L
-
-    /** The external input devices Android has, the head unit's Bluetooth HID among them: what kind each is. */
+    /** The input devices Android has besides its own, the head unit's Bluetooth input link among them. */
     private fun inputs() {
-        var external = 0
-        for (id in InputDevice.getDeviceIds()) {
-            val d = InputDevice.getDevice(id) ?: continue
-            if (d.isVirtual || !d.isExternal) continue
-            external++
-            val kinds = SOURCES.filter { (bits, _) -> d.sources and bits == bits }.joinToString { it.second }
-            val has = d.hasKeys(*KEYS)
-            val keys = KEYS.filterIndexed { i, _ -> has[i] }.joinToString { KeyEvent.keyCodeToString(it).removePrefix("KEYCODE_") }
-            val axes = d.motionRanges.joinToString { "${MotionEvent.axisToString(it.axis)} ${it.min}..${it.max}" }
-            Log.i(
-                TAG,
-                "Probe: input device \"${d.name}\" vendor 0x${d.vendorId.toString(16)} product 0x${d.productId.toString(16)}: " +
-                    "$kinds; keys: ${keys.ifEmpty { "none of interest" }}; axes: ${axes.ifEmpty { "none" }}",
-            )
-        }
-        if (external == 0) Log.i(TAG, "Probe: no external input devices")
-    }
-
-    /** Diagnostics: an event of an external input device that reached the app while it is open. */
-    fun seen(e: InputEvent) {
-        if (!Diag.on) return
-        val d = e.device ?: return
-        if (!d.isExternal) return
-        when (e) {
-            is KeyEvent -> {
-                val action = if (e.action == KeyEvent.ACTION_DOWN) "down" else "up"
-                Log.i(TAG, "HID: \"${d.name}\" key ${KeyEvent.keyCodeToString(e.keyCode)} $action")
-            }
-
-            is MotionEvent -> {
-                val moving = e.actionMasked == MotionEvent.ACTION_HOVER_MOVE || e.actionMasked == MotionEvent.ACTION_MOVE
-                val now = SystemClock.elapsedRealtime()
-                // Moves arrive in long runs
-                if (moving && now - lastMove < 250) return
-                if (moving) lastMove = now
-                Log.i(
-                    TAG,
-                    "HID: \"${d.name}\" ${MotionEvent.actionToString(e.actionMasked)} at ${e.x.toInt()},${e.y.toInt()} " +
-                        "buttons ${e.buttonState} source 0x${e.source.toString(16)}",
-                )
-            }
-        }
+        val devices = Signals.devices()
+        devices.forEach { Log.i(TAG, "Probe: input device $it") }
+        if (devices.isEmpty()) Log.i(TAG, "Probe: no external input devices")
     }
 
     // --- Bluetooth: advertised services (read-only SDP) ---------------------------------------------
@@ -252,8 +191,9 @@ object Probe {
                     latch.countDown()
                 }
             }
-        // ACTION_UUID is a protected system broadcast, so the receiver need not be exported.
-        ctx.registerReceiver(rx, IntentFilter(BluetoothDevice.ACTION_UUID), Context.RECEIVER_NOT_EXPORTED)
+        // Exported: the broadcast comes from the Bluetooth process, which a receiver that is not exported does not
+        // hear. ACTION_UUID is a protected broadcast, so no other app can send it.
+        ctx.registerReceiver(rx, IntentFilter(BluetoothDevice.ACTION_UUID), Context.RECEIVER_EXPORTED)
         try {
             if (!device.fetchUuidsWithSdp()) return null
             latch.await(8, TimeUnit.SECONDS)
@@ -265,14 +205,18 @@ object Probe {
 
     // --- Wi-Fi: open TCP ports (read-only connect, optional HTTP GET) -------------------------------
 
+    /** The open TCP ports among the usual ones, or among [all] of them, and whether every one of those was tried. */
     private fun ports(
         net: Network,
         ip: String,
-    ) {
-        val targets = ((1..1024) + EXTRA_PORTS.asList()).distinct()
+        all: Boolean,
+    ): Pair<List<Int>, Boolean> {
+        val targets = if (all) (1..65535).toList() else ((1..1024) + EXTRA_PORTS.asList()).distinct()
+        val budget = if (all) BUDGET_ALL_MS else BUDGET_MS
+        if (all) Log.i(TAG, "Probe: trying every TCP port once, which takes a few minutes")
         val queue = ConcurrentLinkedQueue(targets)
         val open = ConcurrentLinkedQueue<Int>()
-        val deadline = SystemClock.elapsedRealtime() + BUDGET_MS
+        val deadline = SystemClock.elapsedRealtime() + budget
         val pool = Executors.newFixedThreadPool(WORKERS)
         repeat(WORKERS) {
             pool.execute {
@@ -286,11 +230,49 @@ object Probe {
             }
         }
         pool.shutdown()
-        pool.awaitTermination(BUDGET_MS + 5_000, TimeUnit.MILLISECONDS)
+        pool.awaitTermination(budget + 5_000, TimeUnit.MILLISECONDS)
+        val tried = targets.size - queue.size
         if (open.isEmpty()) {
-            Log.i(TAG, "Probe: no open TCP ports on $ip out of ${targets.size} tried — no other way in over Wi-Fi")
+            Log.i(TAG, "Probe: no open TCP ports on $ip out of $tried tried — no other way in over Wi-Fi")
         } else {
-            Log.i(TAG, "Probe: ${open.size} open TCP port(s) on $ip: ${open.sorted().joinToString()}")
+            Log.i(TAG, "Probe: ${open.size} open TCP port(s) on $ip out of $tried tried: ${open.sorted().joinToString()}")
+        }
+        return open.sorted() to queue.isEmpty()
+    }
+
+    /** Asks the AirPlay server for its description, which names the maker, the model and the firmware. */
+    private fun airplay(
+        net: Network,
+        ip: String,
+    ) {
+        val s =
+            try {
+                net.socketFactory.createSocket()
+            } catch (e: Exception) {
+                return
+            }
+        try {
+            s.connect(InetSocketAddress(ip, AIRPLAY_PORT), CONNECT_MS)
+            s.soTimeout = READ_MS
+            s.getOutputStream().apply {
+                write("GET /info RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: AirPlay/320.20\r\n\r\n".toByteArray())
+                flush()
+            }
+            val buf = ByteArray(8192)
+            var n = 0
+            while (n < buf.size) {
+                val got = read(s, buf, n)
+                if (got <= 0) break
+                n += got
+            }
+            // The description is a binary property list: its names and values are the readable runs in it
+            val text = String(buf, 0, n, Charsets.ISO_8859_1)
+            val words = Regex("[\\x20-\\x7e]{3,}").findAll(text).joinToString(" | ") { it.value.trim() }
+            Log.i(TAG, "Probe: AirPlay server on port $AIRPLAY_PORT says ($n bytes): ${words.take(1500)}")
+        } catch (e: IOException) {
+            Log.i(TAG, "Probe: AirPlay server on port $AIRPLAY_PORT gave no description ($e)")
+        } finally {
+            runCatching { s.close() }
         }
     }
 
@@ -341,9 +323,10 @@ object Probe {
     private fun read(
         s: Socket,
         buf: ByteArray,
+        from: Int = 0,
     ): Int =
         try {
-            s.getInputStream().read(buf)
+            s.getInputStream().read(buf, from, buf.size - from)
         } catch (e: SocketTimeoutException) {
             TIMED_OUT
         } catch (e: IOException) {

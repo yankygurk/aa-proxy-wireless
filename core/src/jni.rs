@@ -159,6 +159,16 @@ pub extern "system" fn Java_me_aap_aaproxy_Native_overlay(
     let _ = catch_unwind(|| overlay::want(on));
 }
 
+/// Turns the detailed log of the relayed traffic on or off, for the running session too (see diag.rs).
+#[no_mangle]
+pub extern "system" fn Java_me_aap_aaproxy_Native_diag(
+    _env: EnvUnowned,
+    _class: JClass,
+    on: jboolean,
+) {
+    let _ = catch_unwind(|| crate::diag::set_live(on));
+}
+
 /// Queues one input command for the running session (see focus.rs); any thread. False if no session took it.
 #[no_mangle]
 pub extern "system" fn Java_me_aap_aaproxy_Native_input(

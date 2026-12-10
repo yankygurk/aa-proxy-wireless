@@ -5,12 +5,13 @@
 //! along with the media sink. It stays: the car keeps receiving and acknowledging the stream, and a copy of the
 //! PCM goes to the app, which plays it on the phone's own output next to the media audio.
 
-use crate::diag;
+use crate::diag::{self, Kind, Seen};
 use crate::frame::{Header, CONTROL, FIRST, LAST};
 use crate::protos::MediaMessageId::{MEDIA_MESSAGE_DATA, MEDIA_MESSAGE_START, MEDIA_MESSAGE_STOP};
 use crate::protos::Start;
 use log::{info, warn};
 use protobuf::Message;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -28,6 +29,8 @@ pub const PACKET_PCM: u8 = 1;
 const PAUSE: Duration = Duration::from_secs(2);
 /// A run of pointer moves is logged once per this many reports.
 const MOVES: u32 = 20;
+/// Messages of one kind that follow each other faster than this are logged as a count.
+const CROWD: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pcm {
@@ -70,9 +73,13 @@ pub struct Tap {
     bytes: usize,
     skipped: u64,
     diag: bool,
-    /// The input channel; known with diagnostics on.
-    input: Option<u8>,
+    /// What each channel carries, from service discovery.
+    kinds: Vec<(u8, Kind)>,
     moves: u32,
+    /// For the log, by channel and name: what the car last reported as a state.
+    states: HashMap<(u8, String), String>,
+    /// For the log, by side, channel and message: when one was last logged, and how many were not since.
+    crowd: HashMap<(bool, u8, u16), (Instant, u32)>,
 }
 
 impl Tap {
@@ -88,8 +95,10 @@ impl Tap {
             bytes: 0,
             skipped: 0,
             diag,
-            input: None,
+            kinds: Vec::new(),
             moves: 0,
+            states: HashMap::new(),
+            crowd: HashMap::new(),
         }
     }
 
@@ -110,22 +119,42 @@ impl Tap {
         self.format(0);
     }
 
-    /// The input channel whose traffic the diagnostics log.
-    pub fn set_input(&mut self, ch: u8) {
-        self.input = Some(ch);
+    /// What each channel carries, for the diagnostics; from the service discovery of a new session.
+    pub fn set_services(&mut self, kinds: Vec<(u8, Kind)>) {
+        self.kinds = kinds;
+        self.moves = 0;
+        self.states.clear();
+        self.crowd.clear();
+    }
+
+    /// The detailed log is on: the session began with it, or the app turned it on since.
+    fn logging(&self) -> bool {
+        self.diag || diag::live()
     }
 
     /// One decrypted car->phone frame that the relay did not reassemble.
     pub fn car(&mut self, h: &Header, plain: &[u8]) {
-        if self.diag {
-            self.log("car", h, plain);
+        if self.logging() {
+            self.log(true, h, plain);
+        }
+    }
+
+    /// One car->phone message of a service channel that the relay reassembled, as the car sent it.
+    pub fn car_whole(&mut self, ch: u8, flags: u8, plain: &[u8]) {
+        if !self.logging() {
+            return;
+        }
+        if flags & CONTROL != 0 {
+            diag::log_control("car", ch, plain);
+        } else {
+            self.message(true, ch, plain);
         }
     }
 
     /// One decrypted phone->car frame.
     pub fn phone(&mut self, h: &Header, plain: &[u8]) {
-        if self.diag {
-            self.log("phone", h, plain);
+        if self.logging() {
+            self.log(false, h, plain);
         }
         if self.guidance.as_ref().is_none_or(|g| g.ch != h.ch) {
             return;
@@ -245,20 +274,93 @@ impl Tap {
         self.skipped = 0;
     }
 
-    /// Diagnostics: control messages of every channel and the traffic of the input channel.
-    fn log(&mut self, side: &str, h: &Header, plain: &[u8]) {
+    /// Diagnostics: the control messages and the traffic of every channel, save media data.
+    fn log(&mut self, car: bool, h: &Header, plain: &[u8]) {
+        let side = if car { "car" } else { "phone" };
         if h.flags & (FIRST | LAST) != FIRST | LAST {
+            // A message of several frames is not put together here. From the phone those are media; the car
+            // has no reason to send one, so its first frame is noted.
+            if car && h.flags & FIRST != 0 && h.ch != 0 {
+                if let Some(id) = diag::be16(plain, 0) {
+                    if let Some(more) = self.spaced(car, h.ch, id) {
+                        diag::signal(&format!(
+                            "channel {} message {id:#06x} of {} bytes in several frames{more}",
+                            h.ch, h.total
+                        ));
+                    }
+                }
+            }
             return;
         }
         if h.ch == 0 || h.flags & CONTROL != 0 {
             diag::log_control(side, h.ch, plain);
-        } else if self.input == Some(h.ch) {
+        } else {
+            self.message(car, h.ch, plain);
+        }
+    }
+
+    fn kind(&self, ch: u8) -> Kind {
+        let known = self.kinds.iter().find(|(c, _)| *c == ch);
+        known.map_or(Kind::Other, |&(_, kind)| kind)
+    }
+
+    /// Diagnostics: one whole message of a service channel.
+    fn message(&mut self, car: bool, ch: u8, plain: &[u8]) {
+        let side = if car { "car" } else { "phone" };
+        let kind = self.kind(ch);
+        if kind == Kind::Input {
             let (text, moved) = diag::input_text(plain);
             self.moves = if moved { self.moves + 1 } else { 0 };
             if !moved || self.moves % MOVES == 1 {
                 info!("{side}: input {text}");
             }
+            if let Some(said) = diag::input_signal(plain).filter(|_| car) {
+                diag::signal(&said);
+            }
+            return;
         }
+        let id = diag::be16(plain, 0).unwrap_or(0);
+        match diag::seen(car, kind, plain) {
+            Seen::Quiet => {}
+            Seen::Line(text) => {
+                if let Some(more) = self.spaced(car, ch, id) {
+                    info!("{side}: channel {ch} {text}{more}");
+                }
+            }
+            Seen::Signal(text) => {
+                if let Some(more) = self.spaced(car, ch, id) {
+                    diag::signal(&format!("channel {ch} {text}{more}"));
+                }
+            }
+            Seen::States(states) => {
+                for (name, value) in states {
+                    let before = self.states.insert((ch, name.clone()), value.clone());
+                    if before.as_ref() != Some(&value) {
+                        diag::signal(&format!("sensor {name}: {value}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a message is to be logged, given when one like it last was: None if it crowds in right after
+    /// it, else a note of how many did since.
+    fn spaced(&mut self, car: bool, ch: u8, id: u16) -> Option<String> {
+        self.spaced_at(car, ch, id, Instant::now())
+    }
+
+    fn spaced_at(&mut self, car: bool, ch: u8, id: u16, now: Instant) -> Option<String> {
+        let (last, kept) = self.crowd.entry((car, ch, id)).or_insert((now, 0));
+        if *last != now && now.saturating_duration_since(*last) < CROWD {
+            *kept += 1;
+            return None;
+        }
+        let more = match std::mem::take(kept) {
+            0 => String::new(),
+            n => format!(" (after {n} more like it)"),
+        };
+        *last = now;
+        Some(more)
     }
 }
 
@@ -487,17 +589,34 @@ mod tests {
     fn diagnostics_do_not_disturb_the_copy() {
         let (tx, rx) = pair();
         let mut t = Tap::new(Some(tx), true);
-        t.set_input(2);
+        t.set_services(vec![
+            (1, Kind::Sink),
+            (2, Kind::Input),
+            (3, Kind::Mic),
+            (CH, Kind::Sink),
+            (8, Kind::Sensor),
+            (9, Kind::Bluetooth),
+            (10, Kind::Wifi),
+        ]);
         t.set_guidance(Guidance {
             ch: CH,
             configs: vec![MONO],
         });
         assert_eq!(recv(&rx).unwrap(), MONO_FORMAT);
-        // Input traffic in both directions, control messages, garbage and multi-frame messages.
+        // Traffic of every kind of channel in both directions, control messages, garbage and multi-frame
+        // messages.
         for flags in [FIRST | LAST, FIRST | LAST | CONTROL, FIRST, 0, LAST] {
-            for ch in [0, 2, CH] {
-                for m in [&[][..], &[0x80], &[0x80, 0x01, 0xff, 0xff], &[0, 7, 8, 1]] {
+            for ch in [0, 1, 2, 3, CH, 8, 9, 10, 11] {
+                for m in [
+                    &[][..],
+                    &[0x80],
+                    &[0x80, 0x01, 0xff, 0xff],
+                    &[0x80, 0x03, 0x52, 0x02, 0x08, 0x01],
+                    &[0x80, 0x08, 0x08, 0x02],
+                    &[0, 7, 8, 1],
+                ] {
                     t.car(&hdr(ch, flags), m);
+                    t.car_whole(ch, flags, m);
                     if ch != CH {
                         t.phone(&hdr(ch, flags), m);
                     }
@@ -507,5 +626,54 @@ mod tests {
         assert!(recv(&rx).is_none());
         t.phone(&hdr(CH, FIRST | LAST), &data(&[1, 2]));
         assert_eq!(recv(&rx).unwrap(), pcm(&[1, 2]));
+        // What the sensors said is remembered by channel and name, and forgotten with a new session.
+        assert_eq!(
+            t.states
+                .get(&(8, "night_mode".to_string()))
+                .map(String::as_str),
+            Some("night_mode: true")
+        );
+        assert!(t.states.keys().all(|(ch, _)| *ch == 8));
+        t.set_services(vec![(8, Kind::Sensor)]);
+        assert!(t.states.is_empty() && t.crowd.is_empty());
+        assert_eq!(t.kind(8), Kind::Sensor);
+        assert_eq!(t.kind(2), Kind::Other);
+    }
+
+    #[test]
+    fn a_crowd_of_messages_is_counted() {
+        let mut t = Tap::new(None, true);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert_eq!(t.spaced_at(true, 1, 7, at(0)).unwrap(), "");
+        // The same message right after: kept from the log, on its channel and from its side only.
+        assert_eq!(t.spaced_at(true, 1, 7, at(10)), None);
+        assert_eq!(t.spaced_at(true, 1, 7, at(99)), None);
+        assert_eq!(t.spaced_at(false, 1, 7, at(20)).unwrap(), "");
+        assert_eq!(t.spaced_at(true, 2, 7, at(20)).unwrap(), "");
+        assert_eq!(t.spaced_at(true, 1, 8, at(20)).unwrap(), "");
+        // The next one that is logged says how many were not.
+        assert_eq!(
+            t.spaced_at(true, 1, 7, at(100)).unwrap(),
+            " (after 2 more like it)"
+        );
+        assert_eq!(t.spaced_at(true, 1, 7, at(150)), None);
+        assert_eq!(
+            t.spaced_at(true, 1, 7, at(1_000)).unwrap(),
+            " (after 1 more like it)"
+        );
+        assert_eq!(t.spaced_at(true, 1, 7, at(2_000)).unwrap(), "");
+    }
+
+    #[test]
+    fn logging_follows_the_app_while_a_session_runs() {
+        let t = Tap::new(None, false);
+        // Other tests leave the switch alone, so it is off unless this test turned it on.
+        assert!(!t.logging());
+        diag::set_live(true);
+        assert!(t.logging());
+        diag::set_live(false);
+        assert!(!t.logging());
+        assert!(Tap::new(None, true).logging());
     }
 }

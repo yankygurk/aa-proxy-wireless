@@ -39,10 +39,12 @@ object Diag {
     @Synchronized
     fun update(ctx: Context) {
         on = Prefs(ctx).diag
+        // A session that is running follows; without the library nothing runs that could
+        runCatching { Native.diag(on) }.onFailure { Log.w(TAG, "The core does not follow the logging switch", it) }
         if (!on) {
             stopLogcat()
         } else if (logcat?.isAlive != true) {
-            val log = logs(ctx).apply { mkdirs() }.resolve("aaproxy.log")
+            val log = file(ctx).apply { parentFile?.mkdirs() }
             // Resume after the last captured line: a process restart neither duplicates nor loses lines
             val since = log.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
             logcat =
@@ -122,6 +124,9 @@ object Diag {
 
     private fun logs(ctx: Context) = File(ctx.filesDir, "logs")
 
+    /** The file the capture writes to; older parts of the log are next to it. */
+    fun file(ctx: Context): File = logs(ctx).resolve("aaproxy.log")
+
     private fun report(ctx: Context) = File(ctx.cacheDir, "reports/aaproxy-report.zip")
 
     @SuppressLint("MissingPermission")
@@ -153,6 +158,10 @@ object Diag {
                     )
                 }
             } ?: appendLine("car: none selected")
+            // What could carry the keys of the car's controls besides the Android Auto session (see Signals.kt)
+            appendLine("bluetooth links: ${Signals.links(ctx)}")
+            appendLine("input devices: ${Signals.devices().ifEmpty { listOf("none besides the phone's own") }.joinToString("; ")}")
+            appendLine("wheel keys: ${runCatching { WheelKeys.current?.state() }.getOrNull() ?: "not listening"}")
             val x509 = CertificateFactory.getInstance("X.509")
             listOf("md", "hu").forEach { who ->
                 appendLine(

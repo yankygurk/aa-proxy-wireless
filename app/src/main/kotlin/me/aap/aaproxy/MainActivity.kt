@@ -15,7 +15,9 @@ import android.os.Build.VERSION.SDK_INT
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
@@ -51,8 +53,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,11 +69,14 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val prefs by lazy { Prefs(this) }
@@ -88,6 +96,8 @@ class MainActivity : ComponentActivity() {
         car = prefs.carAddress
         // Not again on recreation (rotation)
         if (savedInstanceState == null) perms.launch(PERMS)
+        // The app may be opened while no service runs that would have done this
+        lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
         setContent {
             AppTheme { Screen() }
         }
@@ -100,17 +110,17 @@ class MainActivity : ComponentActivity() {
 
     // Diagnostics: what an external input device, such as the head unit's Bluetooth HID, sends while the app is open
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        Probe.seen(ev)
+        Signals.seen(ev)
         return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        Probe.seen(ev)
+        Signals.seen(ev)
         return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        Probe.seen(event)
+        Signals.seen(event)
         return super.dispatchKeyEvent(event)
     }
 
@@ -182,10 +192,18 @@ class MainActivity : ComponentActivity() {
         val carName = devices.firstOrNull { it.address == car }?.name ?: car ?: stringResource(R.string.car_unknown)
         var setupExpanded by remember(ready) { mutableStateOf(!ready) }
         var focusExpanded by remember { mutableStateOf(true) }
+        var testExpanded by remember { mutableStateOf(false) }
+        var logging by remember { mutableStateOf(prefs.diag) }
         var diagExpanded by remember { mutableStateOf(false) }
         var updateExpanded by remember { mutableStateOf(false) }
         var helpExpanded by remember { mutableStateOf(false) }
         val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
+        // While the button test runs, a Back that reaches the app may come from the car: it is noted, and closes the test
+        BackHandler(testExpanded && logging) {
+            Signals.log("phone", "Back reached the app")
+            testExpanded = false
+        }
 
         Scaffold(
             Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -255,7 +273,17 @@ class MainActivity : ComponentActivity() {
                     FocusPad()
                     Toggle(stringResource(R.string.focus_select), stringResource(R.string.focus_select_desc), prefs::focusSelect)
                     Toggle(stringResource(R.string.focus_tracks), stringResource(R.string.focus_tracks_desc), prefs::trackFocus)
+                    Toggle(stringResource(R.string.focus_knob), stringResource(R.string.focus_knob_desc), prefs::trackKnob)
                     Hint(stringResource(R.string.changes_hint))
+                }
+
+                CollapsibleSection(
+                    stringResource(R.string.test),
+                    testExpanded,
+                    { testExpanded = !testExpanded },
+                ) {
+                    Hint(stringResource(R.string.test_desc))
+                    if (logging) ButtonTest() else Hint(stringResource(R.string.test_off))
                 }
 
                 CollapsibleSection(
@@ -264,6 +292,7 @@ class MainActivity : ComponentActivity() {
                     { diagExpanded = !diagExpanded },
                 ) {
                     Toggle(stringResource(R.string.diag_toggle), stringResource(R.string.diag_desc), prefs::diag) {
+                        logging = prefs.diag
                         lifecycleScope.launch(Dispatchers.IO) { Diag.update(applicationContext) }
                     }
                     Hint(stringResource(R.string.diag_bt))
@@ -346,6 +375,43 @@ class MainActivity : ComponentActivity() {
                 PadButton(stringResource(R.string.focus_home)) { key(KeyEvent.KEYCODE_HOME) }
             }
             if (note.isNotEmpty()) Hint(note)
+        }
+    }
+
+    /** Shows what reaches the phone from the car as it comes, newest first (see [Signals]); keeps the screen on meanwhile. */
+    @Composable
+    private fun ButtonTest() {
+        val lines = remember { mutableStateListOf<String>() }
+        var devices by remember { mutableStateOf(emptyList<String>()) }
+        LaunchedEffect(Unit) {
+            val tail = SignalTail(applicationContext)
+            while (true) {
+                val seen = withContext(Dispatchers.IO) { runCatching { tail.poll() to Signals.devices() }.getOrNull() }
+                if (seen != null) {
+                    val (fresh, present) = seen
+                    if (fresh.isNotEmpty()) {
+                        lines.addAll(0, fresh.asReversed())
+                        if (lines.size > SIGNALS_SHOWN) lines.removeRange(SIGNALS_SHOWN, lines.size)
+                    }
+                    devices = present
+                }
+                delay(300)
+            }
+        }
+        DisposableEffect(Unit) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        }
+        Hint(stringResource(R.string.test_devices, devices.joinToString("\n").ifEmpty { stringResource(R.string.test_devices_none) }))
+        if (lines.isEmpty()) {
+            Hint(stringResource(R.string.test_empty))
+        } else {
+            Column(
+                Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                lines.forEach { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+            }
         }
     }
 
@@ -440,5 +506,8 @@ class MainActivity : ComponentActivity() {
         // Not ACCESS_LOCAL_NETWORK: this build targets API 36 (see gradle/libs.versions.toml), for which
         // Android grants it implicitly and asks apps not to request it
         val PERMS = arrayOf(permission.BLUETOOTH_CONNECT, permission.NEARBY_WIFI_DEVICES, permission.POST_NOTIFICATIONS)
+
+        // The button test keeps this many of the latest signals on the screen
+        const val SIGNALS_SHOWN = 40
     }
 }

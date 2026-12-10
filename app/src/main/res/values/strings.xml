@@ -58,12 +58,21 @@
 	<string name="focus_idle">The proxy is not connected to the car.</string>
 	<string name="focus_select">Press selects the highlighted item</string>
 	<string name="focus_select_desc">While the highlight is in use, a press on the car\'s joystick or knob selects the highlighted item instead of clicking where the pointer is. A press after the pointer was moved, or a drag, works as before and ends the use of the highlight.</string>
-	<string name="focus_tracks">Track buttons move the highlight</string>
-	<string name="focus_tracks_desc">Experimental. The car\'s next and previous track buttons (steering wheel, radio) move the highlight instead of changing the track; holding one selects the highlighted item (next) or goes back (previous). With media audio on the car\'s own Bluetooth the app listens for these buttons itself, and the music app no longer gets the car\'s track and pause buttons.</string>
+	<string name="focus_tracks">Track buttons: next selects, previous goes back</string>
+	<string name="focus_tracks_desc">Experimental. The car\'s next track button (steering wheel, radio) selects the highlighted item, as an Enter key would, and its previous track button goes back; holding either does the same. Select acts on Android Auto\'s highlight, not on the pointer: with no highlight on the screen the first press shows it, and the next one activates the highlighted item. With media audio on the car\'s own Bluetooth the app listens for these buttons itself, and the music app no longer gets the car\'s track and pause buttons.</string>
+	<string name="focus_knob">Knob mode for the track buttons</string>
+	<string name="focus_knob_desc">For a car whose radio changes tracks with a knob, such as a tune or scroll knob: next and previous move the highlight from item to item instead, so turning the knob walks it. Holding the next track button then selects, and holding previous goes back. Needs the option above.</string>
+
+	<string name="test">Button test</string>
+	<string name="test_desc">Shows what reaches the phone while you press buttons in the car, within a second of each press: from the head unit in the Android Auto session, from an input device such as the head unit\'s Bluetooth input link, and from the car\'s own Bluetooth. Keep this open while you test; the screen stays on. A press that adds no line here most likely does not reach the phone. If the phone reacts to a press by itself, for example a pointer appears on its screen or it leaves this app, that press does reach it. The same lines go into the diagnostic report.</string>
+	<string name="test_off">Turn on detailed logging under Diagnostics to use the button test.</string>
+	<string name="test_devices">Input devices besides the phone\'s own: %1$s</string>
+	<string name="test_devices_none">none</string>
+	<string name="test_empty">Nothing yet. Press the car\'s joystick once to check that the test is live.</string>
 
 	<string name="diag">Diagnostics</string>
 	<string name="diag_toggle">Detailed logging</string>
-	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses, and the key presses and touch positions that the car\'s controls send. While logging is on, each session also runs a one-time read-only check of which network ports and Bluetooth services the head unit exposes.</string>
+	<string name="diag_desc">Saves more detailed logs on the phone, which costs a little battery and storage. The logs never contain passwords or keys, but they may include device names and addresses, the key presses and touch positions that the car\'s controls send, and changes of the phone\'s volume, screen and Bluetooth links during a session. While logging is on, each session also runs a one-time read-only check of which network ports and Bluetooth services the head unit exposes.</string>
 	<string name="diag_bt">For Bluetooth connection problems: Android only lets apps read their own logs, so please also enable Developer options &gt; “Enable Bluetooth HCI snoop log”, turn Bluetooth off and on again, reproduce the problem, then create a bug report with Developer options &gt; “Take bug report”.</string>
 	<string name="share">Share diagnostic report</string>
 	<string name="clear">Clear logs</string>
