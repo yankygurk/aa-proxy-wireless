@@ -19,7 +19,6 @@ pub const FLAG_NO_BLUETOOTH: i32 = 32;
 pub const FLAG_STEADY_CLICKS: i32 = 64;
 pub const FLAG_FOCUS_SELECT: i32 = 128;
 pub const FLAG_TRACK_FOCUS: i32 = 256;
-pub const FLAG_FOCUS_PUSH: i32 = 512;
 
 const DHU_MAKE: &str = "Google";
 const DHU_MODEL: &str = "Desktop Head Unit";
@@ -44,10 +43,6 @@ pub struct Opts {
     pub focus_select: bool,
     /// The car's next/previous track keys move the highlight (see focus.rs).
     pub track_focus: bool,
-    /// A press during which the car's pointer is pushed away moves the highlight that way (see focus.rs). The
-    /// phone is asked to tell of focus changes and selections, as it tells a head unit whose controller can
-    /// be felt moving; the relay keeps what it tells from a head unit that did not ask.
-    pub focus_push: bool,
 }
 
 impl Opts {
@@ -64,7 +59,6 @@ impl Opts {
             steady_clicks: flags & FLAG_STEADY_CLICKS != 0,
             focus_select: flags & FLAG_FOCUS_SELECT != 0,
             track_focus: flags & FLAG_TRACK_FOCUS != 0,
-            focus_push: flags & FLAG_FOCUS_PUSH != 0,
         }
     }
 }
@@ -102,7 +96,6 @@ impl Patcher {
                     || o.no_media_sink
                     || o.guidance_on_phone
                     || o.no_bluetooth
-                    || o.focus_push
             }
             ch => self.sensor == Some(ch),
         }
@@ -325,29 +318,6 @@ fn patch_sdr(
         }
     }
 
-    if o.focus_push {
-        let wanted = [
-            FeedbackEvent::FEEDBACK_SELECT,
-            FeedbackEvent::FEEDBACK_FOCUS_CHANGE,
-        ];
-        for i in sdr
-            .services
-            .iter_mut()
-            .filter_map(|s| s.input_source_service.as_mut())
-        {
-            let had = i.feedback_events_supported.len();
-            for e in wanted.map(protobuf::EnumOrUnknown::new) {
-                if !i.feedback_events_supported.contains(&e) {
-                    i.feedback_events_supported.push(e);
-                }
-            }
-            if i.feedback_events_supported.len() != had {
-                info!("patch: the phone is asked to tell of focus changes and selections");
-                changed = true;
-            }
-        }
-    }
-
     changed
 }
 
@@ -541,53 +511,6 @@ mod tests {
         );
         // Steadying touches and focus navigation need nothing changed in service discovery.
         assert!(!Patcher::new(Opts::from_flags(0, input)).wants(0));
-        // Pushes do: the phone is asked for feedback.
-        let push = Opts::from_flags(0, FLAG_FOCUS_PUSH);
-        assert_eq!(
-            push,
-            Opts {
-                focus_push: true,
-                ..Default::default()
-            }
-        );
-        assert!(Patcher::new(push).wants(0));
-    }
-
-    #[test]
-    fn focus_push_asks_for_feedback() {
-        let opts = Opts {
-            focus_push: true,
-            ..Default::default()
-        };
-        let select = protobuf::EnumOrUnknown::new(FeedbackEvent::FEEDBACK_SELECT);
-        let change = protobuf::EnumOrUnknown::new(FeedbackEvent::FEEDBACK_FOCUS_CHANGE);
-        let drag = protobuf::EnumOrUnknown::new(FeedbackEvent::FEEDBACK_DRAG_START);
-        let with_input = |asked: &[protobuf::EnumOrUnknown<FeedbackEvent>]| {
-            let mut r: ServiceDiscoveryResponse = parse(&sdr());
-            let s = r.services.add();
-            s.set_id(2);
-            let i = s.input_source_service.mut_or_insert_default();
-            i.keycodes_supported = vec![19, 20, 23, 65_536];
-            i.feedback_events_supported = asked.to_vec();
-            frame(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &r)
-        };
-        let asked = |r: &ServiceDiscoveryResponse| {
-            let i = &r.services[2].input_source_service;
-            assert_eq!(i.keycodes_supported, [19, 20, 23, 65_536]);
-            i.feedback_events_supported.clone()
-        };
-        let (r, _) = patched(opts, with_input(&[]));
-        assert_eq!(asked(&r), [select, change]);
-        // What the car asked for itself stays, once.
-        let (r, _) = patched(opts, with_input(&[drag, change]));
-        assert_eq!(asked(&r), [drag, change, select]);
-        // Nothing to ask where the car asks for both, or has no input service.
-        let mut p = Patcher::new(opts);
-        for orig in [with_input(&[change, select]), sdr()] {
-            let mut v = orig.clone();
-            assert!(!p.car_to_phone(0, &mut v).unwrap());
-            assert_eq!(v, orig);
-        }
     }
 
     #[test]

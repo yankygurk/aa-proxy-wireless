@@ -42,7 +42,6 @@ class Prefs(
     var noBluetooth by flag()
     var steadyClicks by flag()
     var focusSelect by flag(true)
-    var focusPush by flag(true)
     var trackFocus by flag()
     var diag by flag()
     var autoUpdate by flag()
@@ -60,8 +59,7 @@ class Prefs(
                 (if (noBluetooth) Native.FLAG_NO_BLUETOOTH else 0) or
                 (if (steadyClicks) Native.FLAG_STEADY_CLICKS else 0) or
                 (if (focusSelect) Native.FLAG_FOCUS_SELECT else 0) or
-                (if (trackFocus) Native.FLAG_TRACK_FOCUS else 0) or
-                (if (focusPush) Native.FLAG_FOCUS_PUSH else 0)
+                (if (trackFocus) Native.FLAG_TRACK_FOCUS else 0)
 
     private fun flag(default: Boolean = false) =
         object : ReadWriteProperty<Any?, Boolean> {

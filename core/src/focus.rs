@@ -9,27 +9,17 @@
 //!   rotary reports for the phone;
 //! - with `tracks`, next/previous track keys that the car itself reports become rotary steps;
 //! - with `select`, a press from the car that is meant for the highlight becomes a press of the select key, so
-//!   the car's click activates the highlighted item instead of whatever is under its pointer;
-//! - with `push`, a press during which the pointer is pushed away moves the highlight that way, again and again
-//!   while it is held.
+//!   the car's click activates the highlighted item instead of whatever is under its pointer.
 //!
 //! The highlight is in use from a focus move until a touch reaches the phone, which makes Android Auto drop it.
 //! The car reports its pointer only with a press, so a press counts as meant for the highlight if it follows a
 //! focus move closely, or if the pointer is still where the previous press left it. A press that turns into a
 //! drag is passed on as the touch it is.
 //!
-//! What a NavTool unit (CX301 module) reports of its joystick, from its logs: the pointer moves in steps twenty
-//! times a second, up to 75 pixels each, and only those steps are reported, so a pointer that stands at the edge
-//! of the screen says nothing of a push against it. A click takes 20 to 180 ms. The twitch of the joystick as
-//! it is let go arrives as one move a few milliseconds ahead of the release. The first step after a press is no
-//! measure of travel (see steady.rs), which also keeps a pointer that was still coasting when the press came
-//! from counting as pushed.
-//!
-//! So a push is travel within [GRAB] of the press, and its direction that of the travel. A pointer at the edge
-//! cannot show one, and there a press that is held goes on the way of the push before it, which is how the
-//! pointer got there: shortly after that push, or for as long as the pointer rests where it left it. With
-//! pushes on, only a clean click selects: short, and still but for that last twitch. A press that could be a
-//! push that was not seen must not activate anything.
+//! The joystick of a NavTool unit is pressed by pushing it down, and pushed down and aside at once its switch
+//! bounces: the unit reports a click of 20 to 40 ms and, some 50 ms later, the press itself. Clicks of that
+//! length are also made on purpose. So a short click selects only once no press has followed it within
+//! [BOUNCE]; if one has, it was the start of that press, and nothing is selected.
 
 use crate::diag;
 use crate::frame::{Header, CONTROL, FIRST, LAST};
@@ -37,7 +27,7 @@ use crate::protos::key_event::Key;
 use crate::protos::relative_event::Rel;
 use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
 use crate::protos::InputMessageId::{
-    INPUT_MESSAGE_INPUT_FEEDBACK, INPUT_MESSAGE_INPUT_REPORT, INPUT_MESSAGE_KEY_BINDING_RESPONSE,
+    INPUT_MESSAGE_INPUT_REPORT, INPUT_MESSAGE_KEY_BINDING_RESPONSE,
 };
 use crate::protos::KeyCode;
 use crate::protos::PointerAction::{ACTION_DOWN, ACTION_MOVED};
@@ -58,7 +48,6 @@ pub const KIND_ROTARY: i32 = 1;
 
 const REPORT: u16 = INPUT_MESSAGE_INPUT_REPORT as u16;
 const BOUND: u16 = INPUT_MESSAGE_KEY_BINDING_RESPONSE as u16;
-const FEEDBACK: u16 = INPUT_MESSAGE_INPUT_FEEDBACK as u16;
 const UP: u32 = KeyCode::KEYCODE_DPAD_UP as u32;
 const DOWN: u32 = KeyCode::KEYCODE_DPAD_DOWN as u32;
 const LEFT: u32 = KeyCode::KEYCODE_DPAD_LEFT as u32;
@@ -74,21 +63,11 @@ const ROTARY: u32 = KeyCode::KEYCODE_ROTARY_CONTROLLER as u32;
 /// A press this soon after a focus move or a selection is meant for the highlight, wherever the pointer is.
 const RECENT: Duration = Duration::from_secs(5);
 /// A pointer no farther than this, along either axis, from where the previous press left it has not been moved.
-/// A NavTool unit reports a press 25 pixels from where it reported the pointer last.
-const STILL: i64 = 40;
-/// Travel this soon after the press makes it a push. A press that stays put for longer is a touch: held, or
-/// dragged from there.
-const GRAB: Duration = Duration::from_millis(400);
-/// A click is shorter than this, by the car's clock. A press held for as long without travel goes on the way
-/// of the last push, once its release is [LATE]: the reports take their time getting here.
-const CLICK: Duration = Duration::from_millis(200);
-const LATE: Duration = Duration::from_millis(40);
-/// The twitch of a joystick that is let go is reported no longer than this before the release, in seconds of
-/// the car's clock.
-const TWITCH: f64 = 0.02;
-/// While a push is held the highlight moves again after [DELAY], and from then on every [REPEAT].
-const DELAY: Duration = Duration::from_millis(600);
-const REPEAT: Duration = Duration::from_millis(250);
+const STILL: i64 = 30;
+/// A click shorter than this, by the car's clock, may be the bounce that starts a press.
+const SHORT: Duration = Duration::from_millis(60);
+/// The press that a bounce starts follows within this time of it.
+const BOUNCE: Duration = Duration::from_millis(100);
 /// What is due while a message of several frames is in transit waits this long for it.
 const RETRY: Duration = Duration::from_millis(20);
 /// Commands and held reports kept at most; more are not expected, and the oldest go first.
@@ -103,22 +82,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A key that moves the highlight.
 fn moves(code: u32) -> bool {
     matches!(code, UP | DOWN | LEFT | RIGHT | UP_LEFT..=DOWN_RIGHT)
-}
-
-/// Whether a pointer pressed at `pos` is still where the press before left it: at `prev`, or wherever it may
-/// have run on to from there, the way `ran`.
-fn still(prev: Option<Point>, ran: Option<Dir>, pos: Point) -> bool {
-    prev.is_some_and(|p| {
-        let (dx, dy) = (pos.0 - p.0, pos.1 - p.1);
-        let (dx, dy) = match ran {
-            Some(Dir::Up) => (dx, dy.max(0)),
-            Some(Dir::Down) => (dx, dy.min(0)),
-            Some(Dir::Left) => (dx.max(0), dy),
-            Some(Dir::Right) => (dx.min(0), dy),
-            None => (dx, dy),
-        };
-        dx.abs() <= STILL && dy.abs() <= STILL
-    })
 }
 
 /// The key that activates the highlighted item, if the car announced one.
@@ -191,16 +154,8 @@ pub fn command(kind: i32, code: i32, value: i32) -> bool {
 
 // --- the car's input service ---------------------------------------------------------------------------
 
-/// The car's input service, as a channel-0 SERVICE_DISCOVERY_RESPONSE announces it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Input {
-    pub ch: u8,
-    pub keys: Vec<u32>,
-    /// The car itself asks to be told of focus changes and the like.
-    pub feedback: bool,
-}
-
-pub(crate) fn announced(plain: &[u8]) -> Option<Input> {
+/// The input channel and the keys that a channel-0 SERVICE_DISCOVERY_RESPONSE announces.
+pub(crate) fn announced(plain: &[u8]) -> Option<(u8, Vec<u32>)> {
     if diag::be16(plain, 0) != Some(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16) {
         return None;
     }
@@ -209,13 +164,9 @@ pub(crate) fn announced(plain: &[u8]) -> Option<Input> {
         .services
         .iter()
         .find(|s| s.input_source_service.is_some())?;
-    let i = &s.input_source_service;
-    let keys = i.keycodes_supported.iter();
-    Some(Input {
-        ch: u8::try_from(s.id()).ok()?,
-        keys: keys.filter_map(|&k| u32::try_from(k).ok()).collect(),
-        feedback: !i.feedback_events_supported.is_empty(),
-    })
+    let keys = &s.input_source_service.keycodes_supported;
+    let keys = keys.iter().filter_map(|&k| u32::try_from(k).ok());
+    Some((u8::try_from(s.id()).ok()?, keys.collect()))
 }
 
 // --- timestamps ----------------------------------------------------------------------------------------
@@ -273,31 +224,6 @@ pub(crate) struct Opts {
     pub select: bool,
     /// The car's next/previous track keys move the highlight.
     pub tracks: bool,
-    /// A press during which the pointer is pushed away moves the highlight that way. The relay then asks the
-    /// phone to tell of focus changes (see patch.rs), which are kept from a car that did not ask.
-    pub push: bool,
-}
-
-/// Where a push moves the highlight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dir {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-impl Dir {
-    /// The way from `a` to `b`, along the axis of the longer travel.
-    fn of(a: Point, b: Point) -> Self {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        match (dy.abs() >= dx.abs(), dx > 0, dy > 0) {
-            (true, _, true) => Dir::Down,
-            (true, _, false) => Dir::Up,
-            (false, true, _) => Dir::Right,
-            (false, false, _) => Dir::Left,
-        }
-    }
 }
 
 /// A report for the phone.
@@ -309,39 +235,21 @@ pub(crate) enum Emit {
     Held(Vec<u8>),
 }
 
-/// A press that is held back until it is clear what it is.
+/// A press that is held back until it is clear whether it selects or drags.
 struct Press {
     down: Point,
+    /// When it began, and by the car's timestamp.
     at: Instant,
-    /// The car's timestamp of the press.
     ts: u64,
-    /// The first reported move, the reference for the pointer's travel (see steady.rs), and the car's timestamp
-    /// of it.
-    first: Option<(Point, u64)>,
-    last: Point,
-    /// The moves so far, and how many of them reported the same place as the one before.
-    moves: u32,
-    same: u32,
+    /// The first reported move, the reference for the pointer's travel (see steady.rs).
+    first: Option<Point>,
     held: Vec<Vec<u8>>,
-    /// Released without travel, it selects the highlighted item.
-    select: bool,
-    /// Travel soon enough makes it a push.
-    push: bool,
-    /// Held without travel, it goes on this way: that of a push shortly before.
-    on: Option<Dir>,
 }
 
-/// A press that moves the highlight; nothing of it reaches the phone.
-struct Push {
+/// A short click that selects once it is clear that no press follows it.
+struct Late {
     down: Point,
-    at: Instant,
-    dir: Dir,
-    steps: u32,
-    /// When the highlight moves again.
-    next: Instant,
-    last: Point,
-    moves: u32,
-    same: u32,
+    due: Instant,
 }
 
 pub(crate) struct Focus {
@@ -362,21 +270,12 @@ pub(crate) struct Focus {
     armed: bool,
     /// When the highlight last moved or selected.
     moved: Option<Instant>,
-    /// Where the car's pointer was at its last press, or at the end of its last push.
+    /// Where the car's pointer was at its last press.
     pointer: Option<Point>,
     press: Option<Press>,
-    push: Option<Push>,
-    /// The last push: its direction and when it ended.
-    pushed: Option<(Dir, Instant)>,
-    /// The way of the push that the last press was. Let go after the press, the joystick moves the pointer on
-    /// that way without a report of it, as far as the edge.
-    ran: Option<Dir>,
-    /// The pointer has not been taken elsewhere since the last push, and nothing was passed on as a touch.
-    rests: bool,
+    late: Option<Late>,
     /// What is due waits until then for a message in transit.
     later: Option<Instant>,
-    /// The phone's focus feedback is kept from the car, which did not ask for it.
-    quiet: bool,
     out: Vec<Emit>,
 }
 
@@ -396,12 +295,8 @@ impl Focus {
             moved: None,
             pointer: None,
             press: None,
-            push: None,
-            pushed: None,
-            ran: None,
-            rests: false,
+            late: None,
             later: None,
-            quiet: false,
             out: Vec::new(),
         }
     }
@@ -413,12 +308,11 @@ impl Focus {
         sessions.push(Arc::downgrade(&self.inbox));
     }
 
-    /// The car's input service, from service discovery.
-    pub fn set_input(&mut self, i: Input) {
-        let Input { ch, keys, feedback } = i;
+    /// The input channel and the keys the car announced on it.
+    pub fn set_input(&mut self, ch: u8, keys: Vec<u32>) {
         if self.diag {
             info!(
-                "focus: input channel {ch}, rotary {}, D-pad {}, select {:?}, feedback asked for by the car {feedback}",
+                "focus: input channel {ch}, rotary {}, D-pad {}, select {:?}",
                 keys.contains(&ROTARY),
                 [UP, DOWN, LEFT, RIGHT].iter().all(|k| keys.contains(k)),
                 select_key(&keys)
@@ -426,15 +320,11 @@ impl Focus {
         }
         self.input = Some(ch);
         self.keys = keys;
-        self.quiet = self.opts.push && !feedback;
         self.ready = false;
         self.busy = false;
         self.armed = false;
         self.press = None;
-        self.push = None;
-        self.pushed = None;
-        self.ran = None;
-        self.rests = false;
+        self.late = None;
         self.later = None;
         self.pending.clear();
     }
@@ -498,65 +388,44 @@ impl Focus {
         let Some((pos, action)) = single(r) else {
             // Several pointers, or a touch mixed with other events: a touch like any other.
             self.release("the touch is not a plain press");
-            self.end_push(None, now);
             self.armed = false;
             return true;
         };
         if action == ACTION_DOWN {
-            // A press without a release before it: that one is passed on, or was a push to the end.
+            // A press without a release before it: that one is passed on.
             self.release("another press began");
-            self.end_push(None, now);
-            let prev = self.pointer.replace(pos);
-            let still = still(prev, self.ran.take(), pos);
-            self.rests &= still;
-            let recent = |t: Instant| now.saturating_duration_since(t) <= RECENT;
-            let used = self.armed && (still || self.moved.is_some_and(recent));
-            let select = self.opts.select && used && select_key(&self.keys).is_some();
-            let push = self.opts.push && self.can_move();
-            if !(select || push) {
-                if self.armed && self.diag {
-                    info!("focus: press at {pos:?} passed on as a touch, the pointer was at {prev:?} before");
+            if let Some(late) = self.late.take() {
+                // The short click before it was this press beginning.
+                if self.diag {
+                    info!(
+                        "focus: click at {:?} selects nothing, a press at {pos:?} followed it",
+                        late.down
+                    );
                 }
-                self.armed = false;
-                return true;
             }
-            let rests = self.armed && self.rests;
-            let on = self.pushed.filter(|(_, t)| push && (rests || recent(*t)));
-            self.press = Some(Press {
-                down: pos,
-                at: now,
-                ts: r.timestamp(),
-                first: None,
-                last: pos,
-                moves: 0,
-                same: 0,
-                held: vec![msg.to_vec()],
-                select,
-                push,
-                on: on.map(|(dir, _)| dir),
-            });
-            return false;
-        }
-        if let Some(p) = self.push.as_mut() {
-            // The rest of a push.
-            if action == ACTION_MOVED {
-                p.moves += 1;
-                p.same += u32::from(pos == p.last);
-                p.last = pos;
-            } else {
-                self.end_push(Some(pos), now);
+            let prev = self.pointer.replace(pos);
+            let select = self.opts.select && self.armed && select_key(&self.keys).is_some();
+            if select && self.meant(prev, pos, now) {
+                self.press = Some(Press {
+                    down: pos,
+                    at: now,
+                    ts: r.timestamp(),
+                    first: None,
+                    held: vec![msg.to_vec()],
+                });
+                return false;
             }
-            return false;
+            if self.armed && self.diag {
+                info!("focus: press at {pos:?} passed on as a touch, the pointer was at {prev:?} before");
+            }
+            self.armed = false;
+            return true;
         }
         let Some(p) = self.press.as_mut() else {
             return true;
         };
-        let soon = now.saturating_duration_since(p.at) <= GRAB;
         if action == ACTION_MOVED {
-            p.same += u32::from(p.moves > 0 && pos == p.last);
-            p.moves += 1;
-            p.last = pos;
-            let (first, _) = *p.first.get_or_insert((pos, r.timestamp()));
+            let first = *p.first.get_or_insert(pos);
             if !beyond(pos, first) {
                 if p.held.len() >= QUEUE {
                     // Keep the press and its first move: the passing on starts from them.
@@ -565,141 +434,48 @@ impl Focus {
                 p.held.push(msg.to_vec());
                 return false;
             }
-            if p.push && soon {
-                self.start_push(Dir::of(first, pos), "pushed", now);
-                return false;
-            }
             self.release("the pointer travelled");
             return true;
         }
         // Released. Far from the moves that were held back, it ends a drag that reported nothing in between.
-        let from = p.first.map_or(p.down, |(first, _)| first);
-        if beyond(pos, from) {
-            if p.push && soon {
-                self.start_push(Dir::of(from, pos), "pushed", now);
-                self.end_push(Some(pos), now);
-                return false;
-            }
+        if beyond(pos, p.first.unwrap_or(p.down)) {
             self.release("released far from the press");
             return true;
         }
-        // A click, if it is one: with pushes on, a press that was held, or that moved other than in letting
-        // go, may be a push that could not be seen, and must not activate anything.
-        let ticks = |from: u64| r.timestamp().saturating_sub(from) as f64 / self.clock.rate;
+        let down = p.down;
         let held = if r.timestamp() > p.ts {
-            Duration::try_from_secs_f64(ticks(p.ts)).unwrap_or(Duration::MAX)
+            let secs = (r.timestamp() - p.ts) as f64 / self.clock.rate;
+            Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
         } else {
             // The car's clock is of no use.
             now.saturating_duration_since(p.at)
         };
-        let twitch = p.first.is_none_or(|(_, t)| ticks(t) <= TWITCH);
-        let click = !p.push || (held < CLICK && twitch);
-        if self.diag {
-            info!(
-                "focus: press at {:?} released after {} ms at {pos:?}: {} moves, {} of them in place, first at {:?}, twitch {twitch}, click {click}",
-                p.down,
-                held.as_millis(),
-                p.moves,
-                p.same,
-                p.first.map(|(first, _)| first)
-            );
-        }
-        if let (false, Some(dir)) = (click, p.on) {
-            // Not a click, and no travel: the pointer stands at the edge that the last push took it to.
-            self.start_push(dir, "moved in place, so it goes on", now);
-            self.end_push(Some(pos), now);
+        self.press = None;
+        if held >= SHORT {
+            self.select(down, now);
             return false;
         }
-        if !p.select {
-            self.release("no push, and not meant for the highlight");
-            return true;
+        if self.diag {
+            info!(
+                "focus: click of {} ms at {down:?} waits, a press may follow it",
+                held.as_millis()
+            );
         }
-        let down = p.down;
-        self.press = None;
-        if click {
-            self.select(down, now);
-        } else if self.diag {
-            info!("focus: press at {down:?} dropped, it was no clean click");
-        }
+        self.late = Some(Late {
+            down,
+            due: now + BOUNCE,
+        });
         false
     }
 
-    /// Whether the car announced keys that move the highlight.
-    fn can_move(&self) -> bool {
-        self.keys.contains(&ROTARY) || (self.keys.contains(&DOWN) && self.keys.contains(&UP))
-    }
-
-    /// Turns the held press into a push that way; nothing of it reaches the phone.
-    fn start_push(&mut self, dir: Dir, why: &str, now: Instant) {
-        let Some(p) = self.press.take() else {
-            return;
-        };
-        if self.diag {
-            info!(
-                "focus: press at {:?} {why} {dir:?} after {} ms, the pointer went from {:?} to {:?}",
-                p.down,
-                now.saturating_duration_since(p.at).as_millis(),
-                p.first.map(|(first, _)| first),
-                p.last
-            );
-        }
-        self.push = Some(Push {
-            down: p.down,
-            at: p.at,
-            dir,
-            steps: 1,
-            next: now + DELAY,
-            last: p.last,
-            moves: p.moves,
-            same: p.same,
-        });
-        self.go(dir, now);
-    }
-
-    /// The push is over; `at`: where the pointer was released.
-    fn end_push(&mut self, at: Option<Point>, now: Instant) {
-        let Some(p) = self.push.take() else {
-            return;
-        };
-        if self.diag {
-            info!(
-                "focus: push {:?} from {:?} ended after {} ms and {} steps at {:?}: {} moves, {} of them in place",
-                p.dir,
-                p.down,
-                now.saturating_duration_since(p.at).as_millis(),
-                p.steps,
-                at.unwrap_or(p.last),
-                p.moves,
-                p.same
-            );
-        }
-        self.pushed = Some((p.dir, now));
-        self.ran = Some(p.dir);
-        self.rests = true;
-        self.pointer = Some(at.unwrap_or(p.last));
-        self.arm(now);
-    }
-
-    /// Moves the highlight one item that way: up and down through the items, as a rotary control does, left
-    /// and right as a D-pad does, which takes it to the next part of the screen.
-    fn go(&mut self, dir: Dir, now: Instant) {
-        let (key, steps) = match dir {
-            Dir::Up => (None, -1),
-            Dir::Down => (None, 1),
-            Dir::Left => (Some(LEFT), -1),
-            Dir::Right => (Some(RIGHT), 1),
-        };
-        match key.filter(|k| self.keys.contains(k)) {
-            Some(key) => {
-                self.key(key, true, now);
-                self.key(key, false, now);
-                if self.diag {
-                    info!("focus: highlight sent {dir:?}");
-                }
-                self.arm(now);
-            }
-            None => self.step(steps, now),
-        }
+    /// Whether a press at `pos` is meant for the highlight; `prev`: where the pointer was at the press before.
+    fn meant(&self, prev: Option<Point>, pos: Point, now: Instant) -> bool {
+        let recent = self
+            .moved
+            .is_some_and(|t| now.saturating_duration_since(t) <= RECENT);
+        let still =
+            prev.is_some_and(|p| (p.0 - pos.0).abs() <= STILL && (p.1 - pos.1).abs() <= STILL);
+        recent || still
     }
 
     /// Passes a held press on as the touch it turned out to be, which ends the use of the highlight.
@@ -712,7 +488,6 @@ impl Focus {
         }
         self.out.extend(p.held.into_iter().map(Emit::Held));
         self.armed = false;
-        self.rests = false;
     }
 
     fn select(&mut self, at: Point, now: Instant) {
@@ -761,53 +536,17 @@ impl Focus {
         self.moved = Some(now);
     }
 
-    /// One decrypted phone->car frame that the relay did not reassemble; false to keep it from the car. The
-    /// phone tells of focus changes only because the relay asked it to, and the car does not expect them.
-    pub fn phone(&self, h: &Header, msg: &[u8]) -> bool {
-        !(self.quiet
-            && self.input == Some(h.ch)
-            && h.flags & (FIRST | LAST | CONTROL) == FIRST | LAST
-            && diag::be16(msg, 0) == Some(FEEDBACK))
-    }
-
     /// When [Focus::poll] has something to do that no command and no frame brings about.
     pub fn due(&self) -> Option<Instant> {
-        let timed = match (&self.push, &self.press) {
-            (Some(p), _) => Some(p.next),
-            (None, Some(p)) if p.on.is_some() => Some(p.at + CLICK + LATE),
-            (None, Some(p)) if !p.select => Some(p.at + GRAB),
-            _ => None,
-        };
-        match (timed, self.later) {
-            (Some(t), Some(later)) => Some(t.max(later)),
-            (Some(t), None) => Some(t),
+        let due = self.late.as_ref().map(|late| late.due);
+        match (due, self.later) {
+            (Some(due), Some(later)) => Some(due.max(later)),
+            (Some(due), None) => Some(due),
             (None, later) => later.filter(|_| !self.pending.is_empty()),
         }
     }
 
-    /// What time brings about: a held press goes on as a push or turns out a touch, a held push moves on.
-    fn timed(&mut self, now: Instant) {
-        if let Some(p) = self.push.as_mut() {
-            if now >= p.next {
-                p.steps += 1;
-                p.next = now + REPEAT;
-                let dir = p.dir;
-                self.go(dir, now);
-            }
-            return;
-        }
-        let Some(p) = self.press.as_ref() else {
-            return;
-        };
-        let held = now.saturating_duration_since(p.at);
-        match p.on {
-            Some(dir) if held >= CLICK + LATE => self.start_push(dir, "held, so it goes on", now),
-            None if !p.select && held >= GRAB => self.release("held still"),
-            _ => {}
-        }
-    }
-
-    /// Carries out what is due: commands, and what time brings about.
+    /// Carries out what is due: commands, and a short click that no press has followed.
     pub fn poll(&mut self) {
         self.poll_at(Instant::now());
     }
@@ -820,7 +559,9 @@ impl Focus {
             self.later = Some(now + RETRY);
             return;
         }
-        self.timed(now);
+        if let Some(late) = self.late.take_if(|late| now >= late.due) {
+            self.select(late.down, now);
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -907,18 +648,10 @@ mod tests {
     use crate::frame::ENCRYPTED;
     use crate::protos::touch_event::Pointer;
     use crate::protos::PointerAction::{self, ACTION_POINTER_DOWN, ACTION_UP};
-    use crate::protos::{FeedbackEvent, InputFeedback, Service};
+    use crate::protos::Service;
 
     const CH: u8 = 2;
     const ALL: [u32; 9] = [3, 4, UP, DOWN, LEFT, RIGHT, CENTER, ENTER, ROTARY];
-
-    fn service(keys: &[u32]) -> Input {
-        Input {
-            ch: CH,
-            keys: keys.to_vec(),
-            feedback: false,
-        }
-    }
 
     fn hdr(ch: u8, flags: u8) -> Header {
         Header {
@@ -983,17 +716,6 @@ mod tests {
         }
     }
 
-    const SELECT: Opts = Opts {
-        select: true,
-        tracks: false,
-        push: false,
-    };
-    const PUSH: Opts = Opts {
-        select: true,
-        tracks: false,
-        push: true,
-    };
-
     struct T {
         f: Focus,
         start: Instant,
@@ -1003,7 +725,7 @@ mod tests {
     impl T {
         fn new(opts: Opts, keys: &[u32]) -> Self {
             let mut f = Focus::new(opts, true);
-            f.set_input(service(keys));
+            f.set_input(CH, keys.to_vec());
             let start = Instant::now();
             let mut t = Self {
                 f,
@@ -1015,55 +737,17 @@ mod tests {
         }
 
         fn select() -> Self {
-            Self::new(SELECT, &ALL)
-        }
-
-        fn push() -> Self {
-            Self::new(PUSH, &ALL)
+            Self::new(
+                Opts {
+                    select: true,
+                    tracks: false,
+                },
+                &ALL,
+            )
         }
 
         fn wait(&mut self, ms: u64) {
             self.now += Duration::from_millis(ms);
-        }
-
-        /// A touch of the car, stamped with its clock: nanoseconds, as a NavTool unit counts. Whether it
-        /// reached the phone.
-        fn touch(&mut self, action: PointerAction, x: u32, y: u32) -> bool {
-            let ns = self.now.duration_since(self.start).as_nanos() as u64;
-            let mut r = InputReport::parse_from_bytes(&touch(action, x, y)[2..]).unwrap();
-            r.set_timestamp(40_000_000_000 + ns);
-            self.car(&encode(&r))
-        }
-
-        /// What time brings about, as the relay asks for it when it is due.
-        fn poll(&mut self) -> Vec<Emit> {
-            self.f.poll_at(self.now);
-            self.f.take()
-        }
-
-        /// Milliseconds until something is due.
-        fn due(&self) -> Option<u64> {
-            let due = self.f.due()?;
-            Some(due.saturating_duration_since(self.now).as_millis() as u64)
-        }
-
-        /// A push as the car reports it: pressed at (400, 240), the first move off by the car's quirk, then
-        /// one step of travel. What that queued.
-        fn pushed(&mut self, dx: i64, dy: i64) -> Vec<(&'static str, u32, i32)> {
-            assert!(!self.touch(ACTION_DOWN, 400, 240));
-            self.wait(20);
-            assert!(!self.touch(ACTION_MOVED, 375, 215));
-            self.wait(50);
-            let (x, y) = ((375 + dx) as u32, (215 + dy) as u32);
-            assert!(!self.touch(ACTION_MOVED, x, y));
-            self.f.take().iter().map(said).collect()
-        }
-
-        /// The end of that push, soon enough that it did not repeat.
-        fn let_go(&mut self, dx: i64, dy: i64) {
-            self.wait(100);
-            assert!(!self.touch(ACTION_UP, (375 + dx) as u32, (215 + dy) as u32));
-            assert!(self.f.take().is_empty() && self.f.push.is_none());
         }
 
         fn car(&mut self, msg: &[u8]) -> bool {
@@ -1084,6 +768,27 @@ mod tests {
             self.wait(100);
             let up = self.car(&touch(ACTION_UP, x, y));
             (down, up, self.f.take())
+        }
+
+        /// A touch of the car, stamped with its clock: nanoseconds, as a NavTool unit counts. Whether it
+        /// reached the phone.
+        fn touch(&mut self, action: PointerAction, x: u32, y: u32) -> bool {
+            let ns = self.now.duration_since(self.start).as_nanos() as u64;
+            let mut r = InputReport::parse_from_bytes(&touch(action, x, y)[2..]).unwrap();
+            r.set_timestamp(40_000_000_000 + ns);
+            self.car(&encode(&r))
+        }
+
+        /// What time brings about, as the relay asks for it when it is due.
+        fn poll(&mut self) -> Vec<(&'static str, u32, i32)> {
+            self.f.poll_at(self.now);
+            self.f.take().iter().map(said).collect()
+        }
+
+        /// Milliseconds until something is due.
+        fn due(&self) -> Option<u64> {
+            let due = self.f.due()?;
+            Some(due.saturating_duration_since(self.now).as_millis() as u64)
         }
 
         fn selected(&mut self, x: u32, y: u32) -> bool {
@@ -1171,19 +876,8 @@ mod tests {
             m
         };
         let id = MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16;
-        let keys = [19, 23, 65_536];
-        assert_eq!(announced(&msg(&sdr, id)), Some(service(&keys)));
+        assert_eq!(announced(&msg(&sdr, id)), Some((CH, vec![19, 23, 65_536])));
         assert_eq!(announced(&msg(&sdr, id + 1)), None);
-        let wanted = &mut sdr.services[1].input_source_service;
-        wanted
-            .mut_or_insert_default()
-            .feedback_events_supported
-            .push(FeedbackEvent::FEEDBACK_SELECT.into());
-        let with_feedback = Input {
-            feedback: true,
-            ..service(&keys)
-        };
-        assert_eq!(announced(&msg(&sdr, id)), Some(with_feedback));
         sdr.services[1].set_id(300);
         assert_eq!(announced(&msg(&sdr, id)), None);
         sdr.services = vec![video];
@@ -1251,7 +945,7 @@ mod tests {
         // No input channel, then one that the phone has not opened: dropped, not kept for later.
         lock(&f.inbox.q).extend(parse(KIND_ROTARY, 0, 1));
         f.poll_at(now);
-        f.set_input(service(&ALL));
+        f.set_input(CH, ALL.to_vec());
         lock(&f.inbox.q).extend(parse(KIND_ROTARY, 0, 1));
         f.poll_at(now);
         assert!(f.take().is_empty() && f.pending.is_empty());
@@ -1349,11 +1043,23 @@ mod tests {
         let mut t = T::new(Opts::default(), &ALL);
         t.cmd(KIND_ROTARY, 0, 1);
         assert!(!t.selected(10, 10));
-        let mut t = T::new(SELECT, &[UP, DOWN, ROTARY]);
+        let mut t = T::new(
+            Opts {
+                select: true,
+                tracks: false,
+            },
+            &[UP, DOWN, ROTARY],
+        );
         t.cmd(KIND_ROTARY, 0, 1);
         assert!(!t.selected(10, 10));
         // Enter does where there is no D-pad centre.
-        let mut t = T::new(SELECT, &[ENTER, ROTARY]);
+        let mut t = T::new(
+            Opts {
+                select: true,
+                tracks: false,
+            },
+            &[ENTER, ROTARY],
+        );
         t.cmd(KIND_ROTARY, 0, 1);
         let (down, up, out) = t.press(10, 10);
         assert!(!down && !up);
@@ -1369,6 +1075,7 @@ mod tests {
         t.cmd(KIND_ROTARY, 0, 1);
         // As a NavTool unit reports a press: the moves and the release up and to the left of it.
         assert!(!t.car(&touch(ACTION_DOWN, 684, 75)));
+        t.wait(110);
         assert!(!t.car(&touch(ACTION_MOVED, 656, 50)));
         assert!(!t.car(&touch(ACTION_MOVED, 660, 53)));
         assert!(!t.car(&touch(ACTION_UP, 656, 50)));
@@ -1377,6 +1084,132 @@ mod tests {
             [("key", CENTER, 1), ("key", CENTER, 0)]
         );
         assert!(t.f.armed && t.f.press.is_none());
+    }
+
+    const SELECTED: [(&str, u32, i32); 2] = [("key", CENTER, 1), ("key", CENTER, 0)];
+
+    #[test]
+    fn short_click_selects_once_no_press_follows() {
+        let mut t = T::select();
+        t.cmd(KIND_ROTARY, 0, 1);
+        // As short as a NavTool unit reports them, with the twitch of the joystick as it is let go.
+        assert!(!t.touch(ACTION_DOWN, 131, 355));
+        t.wait(29);
+        assert!(!t.touch(ACTION_MOVED, 103, 331));
+        t.wait(3);
+        assert!(!t.touch(ACTION_UP, 103, 331));
+        assert!(t.f.take().is_empty());
+        assert_eq!(t.due(), Some(100));
+        t.wait(99);
+        assert!(t.poll().is_empty());
+        t.wait(1);
+        assert_eq!(t.poll(), SELECTED);
+        assert_eq!(t.due(), None);
+        assert!(t.f.armed && t.f.late.is_none());
+        // One of 60 ms is no bounce and selects at once.
+        t.wait(500);
+        assert!(!t.touch(ACTION_DOWN, 131, 355));
+        t.wait(60);
+        assert!(!t.touch(ACTION_UP, 131, 355));
+        assert_eq!(t.poll(), SELECTED);
+        assert_eq!(t.due(), None);
+    }
+
+    #[test]
+    fn bounce_before_a_press_selects_nothing() {
+        // The joystick is pushed down and aside at once: a click of 24 ms, and 35 ms later the press that drags.
+        let mut t = T::select();
+        t.cmd(KIND_ROTARY, 0, 1);
+        assert!(!t.touch(ACTION_DOWN, 384, 445));
+        t.wait(18);
+        assert!(!t.touch(ACTION_MOVED, 350, 420));
+        t.wait(6);
+        assert!(!t.touch(ACTION_UP, 350, 420));
+        assert_eq!(t.due(), Some(100));
+        t.wait(35);
+        assert!(!t.touch(ACTION_DOWN, 253, 445));
+        assert!(t.f.late.is_none());
+        assert_eq!(t.due(), None);
+        t.wait(48);
+        assert!(!t.touch(ACTION_MOVED, 96, 445));
+        t.wait(50);
+        // The press travels: it is the drag it is, from its own beginning, and nothing was selected.
+        assert!(t.touch(ACTION_MOVED, 25, 445));
+        let out = t.f.take();
+        assert!(matches!(out[..], [Emit::Held(_), Emit::Held(_)]), "{out:?}");
+        assert!(!t.f.armed);
+        t.wait(1_000);
+        assert!(t.poll().is_empty());
+        // A second click right after a short one: one selection, by the second.
+        let mut t = T::select();
+        t.cmd(KIND_ROTARY, 0, 1);
+        assert!(!t.touch(ACTION_DOWN, 131, 355));
+        t.wait(30);
+        assert!(!t.touch(ACTION_UP, 131, 355));
+        t.wait(60);
+        assert!(!t.touch(ACTION_DOWN, 131, 355));
+        t.wait(120);
+        assert!(!t.touch(ACTION_UP, 131, 355));
+        assert_eq!(t.poll(), SELECTED);
+        t.wait(1_000);
+        assert!(t.poll().is_empty());
+    }
+
+    #[test]
+    fn what_is_due_waits_for_a_message_in_transit() {
+        let mut t = T::select();
+        t.cmd(KIND_ROTARY, 0, 1);
+        assert!(!t.touch(ACTION_DOWN, 131, 355));
+        t.wait(30);
+        assert!(!t.touch(ACTION_UP, 131, 355));
+        t.wait(100);
+        assert!(t.f.car_at(&hdr(CH, FIRST), &[1, 2, 3], t.now));
+        assert!(t.poll().is_empty());
+        assert_eq!(t.due(), Some(20));
+        t.wait(20);
+        assert!(t.f.car_at(&hdr(CH, LAST), &[4], t.now));
+        assert_eq!(t.poll(), SELECTED);
+        assert_eq!(t.due(), None);
+        // Commands wait the same way.
+        let mut t = T::new(Opts::default(), &ALL);
+        assert!(t.f.car_at(&hdr(CH, FIRST), &[1, 2, 3], t.now));
+        lock(&t.f.inbox.q).extend(parse(KIND_ROTARY, 0, 1));
+        assert!(t.poll().is_empty());
+        assert_eq!(t.due(), Some(20));
+        assert!(t.f.car_at(&hdr(CH, LAST), &[4], t.now));
+        assert_eq!(t.poll(), [("rotary", ROTARY, 1)]);
+        assert_eq!(t.due(), None);
+    }
+
+    #[test]
+    fn click_is_measured_by_the_cars_clock() {
+        let stamped = |action, ms: u64| {
+            let mut r = InputReport::parse_from_bytes(&touch(action, 400, 300)[2..]).unwrap();
+            r.set_timestamp(7_000_000_000 + ms * 1_000_000);
+            encode(&r)
+        };
+        // A click of 70 ms whose reports got here 20 ms apart, and one of 30 ms that took 90 ms to get here.
+        for (ms, apart, at_once) in [(70, 20, true), (30, 90, false)] {
+            let mut t = T::select();
+            t.cmd(KIND_ROTARY, 0, 1);
+            assert!(!t.car(&stamped(ACTION_DOWN, 0)));
+            t.wait(apart);
+            assert!(!t.car(&stamped(ACTION_UP, ms)));
+            assert_eq!(t.f.take().len(), if at_once { 2 } else { 0 }, "{ms}");
+            assert_eq!(t.due().is_some(), !at_once, "{ms}");
+        }
+    }
+
+    #[test]
+    fn new_session_forgets_a_waiting_click() {
+        let mut t = T::select();
+        t.cmd(KIND_ROTARY, 0, 1);
+        assert!(!t.touch(ACTION_DOWN, 131, 355));
+        t.wait(30);
+        assert!(!t.touch(ACTION_UP, 131, 355));
+        assert!(t.f.late.is_some());
+        t.f.set_input(CH, ALL.to_vec());
+        assert!(t.f.late.is_none() && t.f.due().is_none());
     }
 
     #[test]
@@ -1471,8 +1304,8 @@ mod tests {
     #[test]
     fn track_keys_turn_into_steps() {
         let tracks = Opts {
+            select: true,
             tracks: true,
-            ..SELECT
         };
         let mut t = T::new(tracks, &[NEXT, PREVIOUS, CENTER, ROTARY]);
         assert!(!t.car(&car_key(NEXT, true)));
@@ -1488,450 +1321,6 @@ mod tests {
         let mut t = T::select();
         assert!(t.car(&car_key(NEXT, true)));
         assert!(t.f.take().is_empty() && !t.f.armed);
-    }
-
-    const NEXT_ITEM: [(&str, u32, i32); 1] = [("rotary", ROTARY, 1)];
-    const PREVIOUS_ITEM: [(&str, u32, i32); 1] = [("rotary", ROTARY, -1)];
-    const SELECTED: [(&str, u32, i32); 2] = [("key", CENTER, 1), ("key", CENTER, 0)];
-
-    #[test]
-    fn directions() {
-        assert_eq!(Dir::of((0, 0), (5, 30)), Dir::Down);
-        assert_eq!(Dir::of((0, 0), (-29, -30)), Dir::Up);
-        assert_eq!(Dir::of((10, 10), (60, 0)), Dir::Right);
-        assert_eq!(Dir::of((10, 10), (-60, 40)), Dir::Left);
-    }
-
-    #[test]
-    fn push_moves_the_highlight() {
-        // Not in use before: a push starts it.
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        // The rest of the push is kept from the phone, and moves nothing more.
-        t.wait(50);
-        assert!(!t.touch(ACTION_MOVED, 375, 315));
-        t.wait(50);
-        assert!(!t.touch(ACTION_MOVED, 300, 365));
-        assert!(t.f.take().is_empty());
-        t.wait(50);
-        assert!(!t.touch(ACTION_UP, 300, 365));
-        assert!(t.f.take().is_empty());
-        assert!(t.f.armed && t.f.push.is_none() && t.f.press.is_none());
-        assert_eq!(t.f.pushed.map(|(dir, _)| dir), Some(Dir::Down));
-        assert_eq!(t.f.pointer, Some((300, 365)));
-        assert_eq!(t.due(), None);
-        // The other ways: up through the items, sideways as the D-pad goes.
-        for (dx, dy, want) in [
-            (3, -45, PREVIOUS_ITEM.to_vec()),
-            (60, 9, vec![("key", RIGHT, 1), ("key", RIGHT, 0)]),
-            (-75, 0, vec![("key", LEFT, 1), ("key", LEFT, 0)]),
-        ] {
-            let mut t = T::push();
-            assert_eq!(t.pushed(dx, dy), want, "{dx} {dy}");
-            t.let_go(dx, dy);
-            assert!(t.f.armed);
-        }
-        // Without those keys, sideways is through the items too.
-        let mut t = T::new(PUSH, &[UP, DOWN, CENTER, ROTARY]);
-        assert_eq!(t.pushed(60, 0), NEXT_ITEM);
-        t.let_go(60, 0);
-        let mut t = T::new(PUSH, &[UP, DOWN, CENTER, ROTARY]);
-        assert_eq!(t.pushed(-60, 0), PREVIOUS_ITEM);
-        // And without any key that moves the highlight a press is the touch it was.
-        let mut t = T::new(PUSH, &[CENTER, ENTER]);
-        assert!(t.touch(ACTION_DOWN, 400, 240));
-        assert!(t.f.press.is_none());
-    }
-
-    #[test]
-    fn held_push_repeats() {
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        assert_eq!(t.due(), Some(600));
-        t.wait(599);
-        assert!(t.poll().is_empty());
-        // The pointer has long reached the edge and reports nothing: time alone moves the highlight on.
-        t.wait(1);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        assert_eq!(t.due(), Some(250));
-        t.wait(100);
-        assert!(t.poll().is_empty());
-        t.wait(150);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        // Late by a lot, it still moves one item at a time.
-        t.wait(2_000);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        assert_eq!(t.due(), Some(250));
-        assert!(!t.touch(ACTION_UP, 375, 455));
-        t.wait(1_000);
-        assert!(t.poll().is_empty());
-        assert_eq!(t.due(), None);
-    }
-
-    #[test]
-    fn click_selects_while_pushes_are_on() {
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        t.let_go(0, 50);
-        // A click as the car reports it at its plainest.
-        t.wait(700);
-        assert!(!t.touch(ACTION_DOWN, 400, 290));
-        t.wait(120);
-        assert!(!t.touch(ACTION_UP, 400, 290));
-        assert_eq!(t.f.take().iter().map(said).collect::<Vec<_>>(), SELECTED);
-        // And with the twitch of the joystick as it is let go.
-        t.wait(900);
-        assert!(!t.touch(ACTION_DOWN, 400, 290));
-        t.wait(140);
-        assert!(!t.touch(ACTION_MOVED, 378, 265));
-        t.wait(3);
-        assert!(!t.touch(ACTION_UP, 378, 265));
-        assert_eq!(t.f.take().iter().map(said).collect::<Vec<_>>(), SELECTED);
-        assert!(t.f.armed && t.f.press.is_none());
-    }
-
-    #[test]
-    fn click_long_after_a_push_selects_where_the_pointer_ran_on_to() {
-        // Pushed down and let go at (375, 265); the pointer may be anywhere below that by now.
-        for (x, y, selects) in [
-            (400, 455, true),
-            (360, 240, true),
-            (400, 200, false),
-            (300, 455, false),
-        ] {
-            let mut t = T::push();
-            assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-            t.let_go(0, 50);
-            t.wait(60_000);
-            let down = t.touch(ACTION_DOWN, x, y);
-            let on = t.f.press.as_ref().and_then(|p| p.on);
-            assert_eq!((down, on), (false, selects.then_some(Dir::Down)), "{x} {y}");
-            t.wait(120);
-            let up = t.touch(ACTION_UP, x, y);
-            let out = t.f.take();
-            if selects {
-                assert!(!up, "{x} {y}");
-                assert_eq!(out.iter().map(said).collect::<Vec<_>>(), SELECTED);
-            } else {
-                // The pointer was taken elsewhere: it is in use again.
-                assert!(up && matches!(out[..], [Emit::Held(_)]), "{x} {y}");
-                assert!(!t.f.armed);
-            }
-        }
-        // Only the press right after the push is given that room.
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        t.let_go(0, 50);
-        t.wait(1_000);
-        assert!(!t.touch(ACTION_DOWN, 375, 300));
-        t.wait(100);
-        assert!(!t.touch(ACTION_UP, 375, 300));
-        assert_eq!(t.f.take().iter().map(said).collect::<Vec<_>>(), SELECTED);
-        t.wait(60_000);
-        assert!(!t.touch(ACTION_DOWN, 375, 455));
-        t.wait(100);
-        assert!(t.touch(ACTION_UP, 375, 455));
-        assert!(matches!(t.f.take()[..], [Emit::Held(_)]));
-    }
-
-    #[test]
-    fn click_is_measured_by_the_cars_clock() {
-        let stamped = |action, ms: u64| {
-            let mut r = InputReport::parse_from_bytes(&touch(action, 400, 455)[2..]).unwrap();
-            r.set_timestamp(7_000_000_000 + ms * 1_000_000);
-            encode(&r)
-        };
-        // A click of 190 ms whose release took 40 ms longer to get here, and a press of 210 ms.
-        for (ms, selects) in [(190, true), (210, false)] {
-            let mut t = T::push();
-            t.cmd(KIND_ROTARY, 0, 1);
-            assert!(!t.car(&stamped(ACTION_DOWN, 0)));
-            t.wait(230);
-            assert!(t.poll().is_empty());
-            assert!(!t.car(&stamped(ACTION_UP, ms)));
-            let out = t.f.take();
-            assert_eq!(out.len(), if selects { 2 } else { 0 }, "{ms}");
-        }
-    }
-
-    #[test]
-    fn unclear_press_activates_nothing() {
-        // A move early in the press: the pointer slid along the edge it is pushed against, perhaps.
-        let mut t = T::push();
-        t.cmd(KIND_ROTARY, 0, 1);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        t.wait(40);
-        assert!(!t.touch(ACTION_MOVED, 381, 430));
-        t.wait(90);
-        assert!(!t.touch(ACTION_UP, 381, 430));
-        assert!(t.f.take().is_empty());
-        assert!(t.f.armed && t.f.press.is_none());
-        // Held for long with no push before it that it could go on from.
-        t.wait(100);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        assert_eq!(t.due(), None);
-        t.wait(300);
-        assert!(t.poll().is_empty());
-        assert!(!t.touch(ACTION_UP, 400, 455));
-        assert!(t.f.take().is_empty() && t.f.armed);
-        // The same presses select where pushes are off.
-        let mut t = T::select();
-        t.cmd(KIND_ROTARY, 0, 1);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        t.wait(40);
-        assert!(!t.touch(ACTION_MOVED, 381, 430));
-        t.wait(300);
-        assert!(!t.touch(ACTION_UP, 381, 430));
-        assert_eq!(t.f.take().iter().map(said).collect::<Vec<_>>(), SELECTED);
-    }
-
-    #[test]
-    fn held_press_goes_on_the_way_of_the_last_push() {
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, -50), PREVIOUS_ITEM);
-        t.let_go(0, -50);
-        // The pointer is at the top edge now and cannot show a push: the press alone, held, goes on.
-        t.wait(400);
-        assert!(!t.touch(ACTION_DOWN, 400, 25));
-        assert_eq!(t.due(), Some(240));
-        t.wait(239);
-        assert!(t.poll().is_empty());
-        t.wait(1);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), PREVIOUS_ITEM);
-        assert_eq!(t.due(), Some(600));
-        t.wait(600);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), PREVIOUS_ITEM);
-        t.wait(100);
-        assert!(!t.touch(ACTION_UP, 400, 25));
-        assert!(t.f.take().is_empty());
-        assert_eq!(t.f.pushed.map(|(dir, _)| dir), Some(Dir::Up));
-        assert_eq!(t.f.pointer, Some((400, 25)));
-        // Let go sooner, a press that slid along the edge meanwhile is no click either, and goes on as well.
-        t.wait(300);
-        assert!(!t.touch(ACTION_DOWN, 400, 25));
-        t.wait(40);
-        assert!(!t.touch(ACTION_MOVED, 381, 0));
-        t.wait(50);
-        assert!(!t.touch(ACTION_MOVED, 390, 0));
-        t.wait(50);
-        assert!(!t.touch(ACTION_UP, 390, 0));
-        assert_eq!(
-            t.f.take().iter().map(said).collect::<Vec<_>>(),
-            PREVIOUS_ITEM
-        );
-        assert!(t.f.press.is_none() && t.f.push.is_none());
-        assert_eq!(t.f.pointer, Some((390, 0)));
-        // A real push the other way turns it around, even from a press that could have gone on.
-        t.wait(300);
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        t.let_go(0, 50);
-        // Long after the last push a held press still goes on where the pointer rests: at the bottom edge,
-        // which it ran on to when the joystick was let go after the press.
-        t.wait(60_000);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        assert_eq!(t.due(), Some(240));
-        t.wait(240);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        assert!(!t.touch(ACTION_UP, 400, 455));
-        // A click there selects, and leaves the pointer resting.
-        t.wait(60_000);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        t.wait(150);
-        assert!(!t.touch(ACTION_UP, 400, 455));
-        assert_eq!(t.f.take().iter().map(said).collect::<Vec<_>>(), SELECTED);
-        t.wait(60_000);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        assert_eq!(t.due(), Some(240));
-        assert!(!t.touch(ACTION_UP, 400, 455));
-        t.f.take();
-        // Taken elsewhere, the pointer is in use again: a held press is a touch.
-        t.wait(60_000);
-        assert!(!t.touch(ACTION_DOWN, 200, 300));
-        assert_eq!(t.due(), Some(400));
-        t.wait(400);
-        assert!(matches!(t.poll()[..], [Emit::Held(_)]));
-        assert!(t.touch(ACTION_UP, 200, 300));
-        assert!(!t.f.armed && !t.f.rests);
-        // And back at the edge it stays one, for the highlight is no longer in use.
-        t.wait(60_000);
-        assert!(!t.touch(ACTION_DOWN, 400, 455));
-        assert_eq!(t.due(), Some(400));
-    }
-
-    #[test]
-    fn touches_pass_while_pushes_are_on() {
-        // A click while the highlight is not in use reaches the phone when it is over.
-        let mut t = T::push();
-        let down = touch(ACTION_DOWN, 25, 53);
-        assert!(!t.car(&down));
-        assert_eq!(t.due(), Some(400));
-        t.wait(170);
-        assert!(t.poll().is_empty());
-        assert!(t.car(&touch(ACTION_UP, 25, 53)));
-        assert_eq!(t.f.take(), [Emit::Held(down.clone())]);
-        assert!(!t.f.armed && t.f.press.is_none());
-        // A press that stays put is a touch from then on: a long press, or the start of a drag.
-        t.wait(1_000);
-        assert!(!t.car(&down));
-        t.wait(400);
-        assert_eq!(t.poll(), [Emit::Held(down.clone())]);
-        assert_eq!(t.due(), None);
-        assert!(t.car(&touch(ACTION_MOVED, 0, 28)));
-        assert!(t.car(&touch(ACTION_MOVED, 300, 200)));
-        assert!(t.car(&touch(ACTION_UP, 300, 200)));
-        assert!(t.f.take().is_empty() && !t.f.armed);
-        // With the highlight in use a press waits for its release, and late travel makes it the drag it is.
-        t.cmd(KIND_ROTARY, 0, 1);
-        t.wait(6_000);
-        t.f.pointer = Some((25, 53));
-        assert!(!t.car(&down));
-        assert_eq!(t.due(), None);
-        t.wait(500);
-        let slip = touch(ACTION_MOVED, 0, 28);
-        assert!(!t.car(&slip));
-        assert!(t.car(&touch(ACTION_MOVED, 60, 28)));
-        assert_eq!(t.f.take(), [Emit::Held(down), Emit::Held(slip)]);
-        assert!(!t.f.armed);
-    }
-
-    #[test]
-    fn coasting_pointer_is_no_push() {
-        // The pointer was still moving when the press came: one big first step, then nothing.
-        let mut t = T::push();
-        let down = touch(ACTION_DOWN, 196, 270);
-        let coast = touch(ACTION_MOVED, 171, 287);
-        assert!(!t.car(&down));
-        t.wait(30);
-        assert!(!t.car(&coast));
-        t.wait(80);
-        assert!(t.car(&touch(ACTION_UP, 171, 287)));
-        assert_eq!(t.f.take(), [Emit::Held(down), Emit::Held(coast)]);
-        assert!(t.f.pushed.is_none());
-    }
-
-    #[test]
-    fn push_seen_only_at_its_release() {
-        let mut t = T::push();
-        assert!(!t.touch(ACTION_DOWN, 400, 240));
-        t.wait(120);
-        assert!(!t.touch(ACTION_UP, 400, 340));
-        assert_eq!(t.f.take().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        assert!(t.f.push.is_none() && t.f.armed);
-        assert_eq!(t.f.pointer, Some((400, 340)));
-        // Too late for a push, it is the end of a drag.
-        let down = touch(ACTION_DOWN, 400, 240);
-        t.wait(6_000);
-        t.f.armed = false;
-        assert!(!t.car(&down));
-        t.wait(399);
-        assert!(t.poll().is_empty());
-        t.wait(2);
-        assert_eq!(t.poll(), [Emit::Held(down)]);
-        assert!(t.car(&touch(ACTION_UP, 400, 340)));
-    }
-
-    #[test]
-    fn push_without_select() {
-        let opts = Opts {
-            select: false,
-            ..PUSH
-        };
-        let mut t = T::new(opts, &ALL);
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        t.let_go(0, 50);
-        // A click is a touch, and ends the use of the highlight.
-        let down = touch(ACTION_DOWN, 400, 290);
-        t.wait(500);
-        assert!(!t.car(&down));
-        assert_eq!(t.due(), Some(240));
-        t.wait(100);
-        assert!(t.car(&touch(ACTION_UP, 400, 290)));
-        assert_eq!(t.f.take(), [Emit::Held(down)]);
-        assert!(!t.f.armed);
-    }
-
-    #[test]
-    fn push_ends_with_whatever_comes() {
-        // Another press without a release, and a touch of two pointers.
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        assert!(!t.touch(ACTION_DOWN, 100, 100));
-        assert!(t.f.push.is_none() && t.f.press.is_some());
-        assert_eq!(t.f.pushed.map(|(dir, _)| dir), Some(Dir::Down));
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        let two = {
-            let mut r = InputReport::new();
-            r.set_timestamp(9);
-            let touch = r.touch_event.mut_or_insert_default();
-            for id in 0..2 {
-                let mut p = Pointer::new();
-                p.set_x(1);
-                p.set_y(2);
-                p.set_pointer_id(id);
-                touch.pointer_data.push(p);
-            }
-            touch.set_action(ACTION_POINTER_DOWN);
-            encode(&r)
-        };
-        assert!(t.car(&two));
-        assert!(t.f.push.is_none() && !t.f.armed);
-        assert_eq!(t.due(), None);
-    }
-
-    #[test]
-    fn what_is_due_waits_for_a_message_in_transit() {
-        let mut t = T::push();
-        assert_eq!(t.pushed(0, 50), NEXT_ITEM);
-        t.wait(600);
-        assert!(t.f.car_at(&hdr(CH, FIRST), &[1, 2, 3], t.now));
-        assert!(t.poll().is_empty());
-        assert_eq!(t.due(), Some(20));
-        t.wait(20);
-        assert!(t.poll().is_empty());
-        assert!(t.f.car_at(&hdr(CH, LAST), &[4], t.now));
-        assert_eq!(t.due(), Some(20));
-        t.wait(20);
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        assert_eq!(t.due(), Some(250));
-        // Commands wait the same way.
-        let mut t = T::new(Opts::default(), &ALL);
-        assert!(t.f.car_at(&hdr(CH, FIRST), &[1, 2, 3], t.now));
-        lock(&t.f.inbox.q).extend(parse(KIND_ROTARY, 0, 1));
-        assert!(t.poll().is_empty());
-        assert_eq!(t.due(), Some(20));
-        assert!(t.f.car_at(&hdr(CH, LAST), &[4], t.now));
-        assert_eq!(t.poll().iter().map(said).collect::<Vec<_>>(), NEXT_ITEM);
-        assert_eq!(t.due(), None);
-    }
-
-    #[test]
-    fn feedback_is_kept_from_a_car_that_did_not_ask() {
-        let feedback = {
-            let mut f = InputFeedback::new();
-            f.set_event(FeedbackEvent::FEEDBACK_FOCUS_CHANGE);
-            let mut m = FEEDBACK.to_be_bytes().to_vec();
-            f.write_to_vec(&mut m).unwrap();
-            m
-        };
-        let whole = hdr(CH, FIRST | LAST);
-        let t = T::push();
-        assert!(!t.f.phone(&whole, &feedback));
-        // Anything else the phone sends there, and feedback anywhere else or in an odd shape, passes.
-        assert!(t.f.phone(&whole, &[0x80, 0x02, 8, 1]));
-        assert!(t.f.phone(&whole, &[]));
-        assert!(t.f.phone(&hdr(CH + 1, FIRST | LAST), &feedback));
-        assert!(t.f.phone(&hdr(CH, FIRST), &feedback));
-        assert!(t.f.phone(&hdr(CH, FIRST | LAST | CONTROL), &feedback));
-        // Without pushes nobody asked the phone for it, and a car that asked itself gets it.
-        assert!(T::select().f.phone(&whole, &feedback));
-        let mut f = Focus::new(PUSH, false);
-        assert!(f.phone(&whole, &feedback));
-        f.set_input(Input {
-            feedback: true,
-            ..service(&ALL)
-        });
-        assert!(f.phone(&whole, &feedback));
     }
 
     #[test]
@@ -1954,7 +1343,7 @@ mod tests {
         assert!(t.f.take().is_empty() && t.f.armed && t.f.press.is_none());
         // A new service discovery starts over.
         assert!(!t.car(&down));
-        t.f.set_input(service(&ALL));
+        t.f.set_input(CH, ALL.to_vec());
         assert!(t.f.press.is_none() && !t.f.armed && !t.f.ready);
     }
 }

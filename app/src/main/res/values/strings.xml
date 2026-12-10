@@ -56,8 +56,6 @@
 	<string name="focus_back">Back</string>
 	<string name="focus_home">Home</string>
 	<string name="focus_idle">The proxy is not connected to the car.</string>
-	<string name="focus_push">Hold and push moves the highlight</string>
-	<string name="focus_push_desc">Experimental. Press the joystick and push it: up or down moves the highlight to the previous or next item, left or right jumps to the next part of the screen. Keep holding and it keeps moving. A pointer that is already against the edge of the screen cannot show a push, so there just press and hold: the highlight goes on the way of your last push. A short click selects. To drag the map or a list with this on, move the pointer there, press, wait half a second, then push; right after moving the highlight, wait a few seconds first.</string>
 	<string name="focus_select">Press selects the highlighted item</string>
 	<string name="focus_select_desc">While the highlight is in use, a press on the car\'s joystick or knob selects the highlighted item instead of clicking where the pointer is. A press after the pointer was moved, or a drag, works as before and ends the use of the highlight.</string>
 	<string name="focus_tracks">Track buttons move the highlight</string>

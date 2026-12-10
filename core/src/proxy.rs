@@ -223,10 +223,10 @@ impl Rewriter {
             if self.diag {
                 diag::log_sdr("car", &msg);
             }
-            if let Some(input) = focus::announced(&msg) {
-                hooks.tap.set_input(input.ch);
-                hooks.steady.set_input(input.ch);
-                hooks.focus.set_input(input);
+            if let Some((ch, keys)) = focus::announced(&msg) {
+                hooks.tap.set_input(ch);
+                hooks.steady.set_input(ch);
+                hooks.focus.set_input(ch, keys);
             }
         }
         if self.patcher.car_to_phone(h.ch, &mut msg)? && self.diag && h.ch == 0 {
@@ -461,7 +461,7 @@ fn pump(
                         }
                         None => {
                             hooks.tap.phone(&h, plain);
-                            hooks.focus.phone(&h, plain) && ov.phone(h, plain)?
+                            ov.phone(h, plain)?
                         }
                     };
                     if fwd {
@@ -511,7 +511,6 @@ pub async fn run(
             focus::Opts {
                 select: opts.focus_select,
                 tracks: opts.track_focus,
-                push: opts.focus_push,
             },
             diag,
         ),
@@ -521,7 +520,7 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let rd = [car.can_read(&phone), phone.can_read(&car)];
-        // A held press or push of the car is due for something at a set time.
+        // A click of the car may be due for its selection at a set time.
         let due = hooks.focus.due().map(tokio::time::Instant::from_std);
         // Readiness futures borrow the sockets immutably and are cancel-safe; so are Notified and Sleep.
         let (timed, poll) = tokio::select! {
@@ -996,16 +995,17 @@ mod tests {
         status.set_status(0);
         status.write_to_vec(&mut bound).unwrap();
 
-        let report = |f: &dyn Fn(&mut InputReport)| {
+        // Reports of the car, stamped in milliseconds of its clock, which counts nanoseconds.
+        let report = |ms: u64, f: &dyn Fn(&mut InputReport)| {
             let mut r = InputReport::new();
-            r.set_timestamp(1);
+            r.set_timestamp(1 + ms * 1_000_000);
             f(&mut r);
             let mut m = REPORT.to_vec();
             r.write_to_vec(&mut m).unwrap();
             m
         };
-        let touch = |action: PointerAction, x: u32, y: u32| {
-            report(&|r| {
+        let touch = |ms: u64, action: PointerAction, x: u32, y: u32| {
+            report(ms, &|r| {
                 let mut p = Pointer::new();
                 p.set_x(x);
                 p.set_y(y);
@@ -1015,28 +1015,37 @@ mod tests {
                 t.set_action(action);
             })
         };
-        let right = report(&|r| {
+        let right = report(130, &|r| {
             let mut k = Key::new();
             k.set_keycode(RIGHT);
             k.set_down(true);
             k.set_metastate(0);
             r.key_event.mut_or_insert_default().keys.push(k);
         });
-        // The car's part after the highlight moved: a press, a D-pad key of its own, and a press that drags.
-        let sent = [
-            touch(ACTION_DOWN, 100, 100),
-            touch(ACTION_UP, 100, 100),
+        // The car's part after the highlight moved: a click, a D-pad key of its own, and a click as short as
+        // the bounce of its joystick.
+        let clicks = [
+            touch(0, ACTION_DOWN, 100, 100),
+            touch(120, ACTION_UP, 100, 100),
             right.clone(),
-            touch(ACTION_DOWN, 684, 75),
-            touch(ACTION_MOVED, 656, 50),
-            touch(ACTION_MOVED, 700, 50),
-            touch(ACTION_UP, 700, 50),
+            touch(1_000, ACTION_DOWN, 100, 100),
+            touch(1_030, ACTION_UP, 100, 100),
+        ];
+        // Then that bounce for real: a short click, and at once the press that drags.
+        let sent = [
+            touch(2_000, ACTION_DOWN, 600, 90),
+            touch(2_025, ACTION_UP, 600, 90),
+            touch(2_070, ACTION_DOWN, 684, 75),
+            touch(2_090, ACTION_MOVED, 656, 50),
+            touch(2_140, ACTION_MOVED, 700, 50),
+            touch(2_300, ACTION_UP, 700, 50),
+            right.clone(),
         ];
         // The drag as the phone gets it: from the press, without the jump of the car's first move.
         let drag = [
-            touch(ACTION_DOWN, 684, 75),
-            touch(ACTION_MOVED, 728, 75),
-            touch(ACTION_UP, 728, 75),
+            touch(2_070, ACTION_DOWN, 684, 75),
+            touch(2_140, ACTION_MOVED, 728, 75),
+            touch(2_300, ACTION_UP, 728, 75),
         ];
 
         let opts = Opts {
@@ -1049,6 +1058,7 @@ mod tests {
         let proxy = thread::spawn(move || run_proxy(phone, car, opts, None));
         let (step, steps) = mpsc::channel();
         let relayed = (announce.clone(), bound.clone());
+        let last = right.clone();
         let phone = thread::spawn(move || {
             let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
             assert_eq!(p.recv().1, VERSION_REQ);
@@ -1074,16 +1084,26 @@ mod tests {
             let turn = &r.relative_event.data[0];
             assert_eq!((turn.keycode(), turn.delta()), (ROTARY, 1));
             step.send(()).unwrap();
-            // The car's press, as a press of the select key.
-            for down in [true, false] {
-                let r = made(next());
+            // The car's click, as a press of the select key.
+            let selected = |m: Vec<u8>, down: bool| {
+                let r = made(m);
                 let k = &r.key_event.keys[0];
                 assert_eq!((k.keycode(), k.down()), (CENTER, down));
-            }
+            };
+            selected(next(), true);
+            selected(next(), false);
             assert_eq!(next(), right);
+            // The short one too, once it is clear that no press follows it.
+            selected(next(), true);
+            selected(next(), false);
+            step.send(()).unwrap();
+            // The bounce selects nothing; the press it began is the drag it is.
             for want in drag {
                 assert_eq!(next(), want);
             }
+            assert_eq!(next(), right);
+            step.send(()).unwrap();
+            assert_eq!(next(), right);
         });
 
         let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
@@ -1097,171 +1117,17 @@ mod tests {
         steps.recv().unwrap();
         assert!(focus::command(KIND_ROTARY, 0, 1));
         steps.recv().unwrap();
+        for m in &clicks {
+            c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, m);
+        }
+        steps.recv().unwrap();
         for m in &sent {
             c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, m);
         }
-        phone.join().unwrap();
-        drop(c);
-        proxy.join().unwrap().unwrap();
-    }
-
-    #[test]
-    fn push_moves_the_highlight_until_it_is_let_go() {
-        use crate::protos::key_event::Key;
-        use crate::protos::touch_event::Pointer;
-        use crate::protos::ControlMessageType::MESSAGE_SERVICE_DISCOVERY_RESPONSE;
-        use crate::protos::InputMessageId::{
-            INPUT_MESSAGE_INPUT_FEEDBACK, INPUT_MESSAGE_INPUT_REPORT,
-            INPUT_MESSAGE_KEY_BINDING_REQUEST, INPUT_MESSAGE_KEY_BINDING_RESPONSE,
-        };
-        use crate::protos::PointerAction::{self, ACTION_DOWN, ACTION_MOVED, ACTION_UP};
-        use crate::protos::{
-            FeedbackEvent, InputFeedback, InputReport, KeyBindingRequest, KeyBindingResponse,
-            Service, ServiceDiscoveryResponse,
-        };
-        use protobuf::Message;
-        use std::sync::mpsc;
-
-        let _turn = focus::serial();
-        const INPUT: u8 = 2;
-        const BACK: u32 = 4;
-        const ROTARY: u32 = 65_536;
-        const REPORT: [u8; 2] = (INPUT_MESSAGE_INPUT_REPORT as u16).to_be_bytes();
-        let message = |id: u16, m: &dyn protobuf::MessageDyn| {
-            let mut v = id.to_be_bytes().to_vec();
-            m.write_to_vec_dyn(&mut v).unwrap();
-            v
-        };
-        let mut sdr = ServiceDiscoveryResponse::new();
-        let mut input = Service::new();
-        input.set_id(INPUT.into());
-        input
-            .input_source_service
-            .mut_or_insert_default()
-            .keycodes_supported = vec![4, 19, 20, 21, 22, 23, 65_536];
-        sdr.services.push(input);
-        let announce = message(MESSAGE_SERVICE_DISCOVERY_RESPONSE as u16, &sdr);
-        let mut status = KeyBindingResponse::new();
-        status.set_status(0);
-        let bound = message(INPUT_MESSAGE_KEY_BINDING_RESPONSE as u16, &status);
-        let mut focus_change = InputFeedback::new();
-        focus_change.set_event(FeedbackEvent::FEEDBACK_FOCUS_CHANGE);
-        let feedback = message(INPUT_MESSAGE_INPUT_FEEDBACK as u16, &focus_change);
-        let mut keys = KeyBindingRequest::new();
-        keys.keycodes = vec![4];
-        let bind = message(INPUT_MESSAGE_KEY_BINDING_REQUEST as u16, &keys);
-
-        let report = |f: &dyn Fn(&mut InputReport)| {
-            let mut r = InputReport::new();
-            r.set_timestamp(1);
-            f(&mut r);
-            let mut m = REPORT.to_vec();
-            r.write_to_vec(&mut m).unwrap();
-            m
-        };
-        let touch = |action: PointerAction, x: u32, y: u32| {
-            report(&|r| {
-                let mut p = Pointer::new();
-                p.set_x(x);
-                p.set_y(y);
-                p.set_pointer_id(0);
-                let t = r.touch_event.mut_or_insert_default();
-                t.pointer_data.push(p);
-                t.set_action(action);
-            })
-        };
-        let back = report(&|r| {
-            let mut k = Key::new();
-            k.set_keycode(BACK);
-            k.set_down(true);
-            k.set_metastate(0);
-            r.key_event.mut_or_insert_default().keys.push(k);
-        });
-        // The joystick is pressed and pushed down; the pointer runs to the edge and reports no more.
-        let push = [
-            touch(ACTION_DOWN, 400, 240),
-            touch(ACTION_MOVED, 375, 215),
-            touch(ACTION_MOVED, 375, 265),
-            touch(ACTION_MOVED, 375, 430),
-        ];
-
-        let opts = Opts {
-            steady_clicks: true,
-            focus_select: true,
-            focus_push: true,
-            ..Opts::default()
-        };
-        let (car_peer, car) = pair();
-        let (phone_peer, phone) = pair();
-        let proxy = thread::spawn(move || run_proxy(phone, car, opts, None));
-        let (step, steps) = mpsc::channel();
-        let from_phone = (feedback, bind.clone());
-        let (relayed, last) = (bound.clone(), back.clone());
-        let phone = thread::spawn(move || {
-            let mut p = Peer::new(phone_peer, tls::server(&certs()).unwrap());
-            assert_eq!(p.recv().1, VERSION_REQ);
-            p.send(0, FIRST | LAST, 0, VERSION_RESP);
-            p.handshake();
-            assert_eq!(p.recv().1, AUTH);
-            // The phone is asked to tell of focus changes.
-            let announced = p.recv().1;
-            let sdr = ServiceDiscoveryResponse::parse_from_bytes(&announced[2..]).unwrap();
-            let asked = &sdr.services[0]
-                .input_source_service
-                .feedback_events_supported;
-            assert_eq!(asked.len(), 2);
-            let turned = |p: &mut Peer| {
-                let (h, m) = p.recv();
-                assert_eq!((h.ch, h.flags), (INPUT, ENCRYPTED | FIRST | LAST));
-                if m == last {
-                    return false;
-                }
-                assert_eq!(m[..2], REPORT);
-                let r = InputReport::parse_from_bytes(&m[2..]).unwrap();
-                assert!(r.touch_event.is_none() && r.key_event.is_none());
-                let turn = &r.relative_event.data[0];
-                assert_eq!((turn.keycode(), turn.delta()), (ROTARY, 1));
-                true
-            };
-            assert_eq!(p.recv().1, relayed);
-            step.send(()).unwrap();
-            // The push moves the highlight at once, and again when it has been held for a while.
-            assert!(turned(&mut p));
-            let moved = Instant::now();
-            assert!(turned(&mut p));
-            let held = moved.elapsed();
-            assert!(
-                held > Duration::from_millis(400) && held < Duration::from_secs(5),
-                "{held:?}"
-            );
-            // What the phone tells of it is not for this car; the rest of what it sends is.
-            p.send(INPUT, ENCRYPTED | FIRST | LAST, 0, &from_phone.0);
-            p.send(INPUT, ENCRYPTED | FIRST | LAST, 0, &from_phone.1);
-            // Nothing of the push reaches the phone as a touch. It may move the highlight once more before
-            // the car's release gets here.
-            while turned(&mut p) {}
-        });
-
-        let mut c = Peer::new(car_peer, tls::client(&certs()).unwrap());
-        c.send(0, FIRST | LAST, 0, VERSION_REQ);
-        assert_eq!(c.recv().1, VERSION_RESP);
-        c.handshake();
-        c.send(0, FIRST | LAST, 0, AUTH);
-        c.send(0, ENCRYPTED | FIRST | LAST, 0, &announce);
-        c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, &bound);
+        // Nothing comes late: a selection by the bounce would have been due by now.
         steps.recv().unwrap();
-        for m in &push {
-            c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, m);
-        }
-        let (h, m) = c.recv();
-        assert_eq!((h.ch, m), (INPUT, bind));
-        c.send(
-            INPUT,
-            ENCRYPTED | FIRST | LAST,
-            0,
-            &touch(ACTION_UP, 375, 430),
-        );
-        c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, &back);
+        thread::sleep(Duration::from_millis(250));
+        c.send(INPUT, ENCRYPTED | FIRST | LAST, 0, &last);
         phone.join().unwrap();
         drop(c);
         proxy.join().unwrap().unwrap();
