@@ -105,6 +105,7 @@ object Signals {
         runCatching {
             InputDevice
                 .getDeviceIds()
+                .toList()
                 .mapNotNull { InputDevice.getDevice(it) }
                 .filter { !it.isVirtual && it.isExternal }
                 .map { describe(it) }
