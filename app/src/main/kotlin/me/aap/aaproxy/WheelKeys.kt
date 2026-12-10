@@ -25,9 +25,12 @@ import java.io.Closeable
  * whenever another player starts or stops, which keeps it the most recent one.
  *
  * Experimental. While it runs, the music app does not get the car's track and play/pause buttons. Next selects
- * the highlighted item and previous goes back; a held button, for which the car sends fast forward or rewind,
- * does the same. As a [knob], for a car whose radio sends next and previous from a knob that is turned, they
- * move the highlight instead, and only the held buttons select and go back.
+ * the highlighted item and previous goes back. As a [knob], for a car whose radio sends next and previous from a
+ * knob that is turned, they move the highlight instead, and the car's play and pause keys go back.
+ *
+ * A held button differs by car. One sends fast forward or rewind, which select and go back like the track keys.
+ * Another, a 2014 Lexus for one, sends the track key again five times a second for as long as the button is
+ * down: such a run is one press where the key selects or goes back, and walks the highlight where it moves it.
  */
 class WheelKeys(
     ctx: Context,
@@ -48,6 +51,9 @@ class WheelKeys(
 
         // A car may send the track key before the key of a hold: both within this time are one press
         private const val SAME_MS = 1_500L
+
+        // Track keys that follow each other faster than this are one run: a held button, or a knob that is turned
+        private const val RUN_MS = 300L
         private const val RATE = 8_000
         private const val ACTIONS =
             PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
@@ -72,6 +78,7 @@ class WheelKeys(
     private var restarted = 0L
     private val held = HashMap<Int, Long>()
     private val acted = HashMap<Int, Long>()
+    private val runs = HashMap<Int, Long>()
 
     @Volatile private var heard = 0
 
@@ -124,8 +131,8 @@ class WheelKeys(
     /** For the diagnostic report: whether the session and the silent stream are up, and how many keys came. */
     fun state(): String {
         val up = if (session?.isActive == true) "active" else "not active"
-        val playing = if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) "playing" else "not playing"
-        return "${if (knob) "knob" else "buttons"} mode, session $up, silent stream $playing, $heard key presses heard"
+        // 3 is playing; it is paused for a moment whenever the stream is restarted
+        return "${if (knob) "knob" else "buttons"} mode, session $up, silent stream state ${track?.playState}, $heard key presses heard"
     }
 
     private fun start() {
@@ -205,11 +212,24 @@ class WheelKeys(
         // The key of a held button repeats while the button is down
         val repeated = before != null && now - before <= HOLD_MS
         when (code) {
-            KeyEvent.KEYCODE_MEDIA_NEXT -> if (knob) step(1) else key(KeyEvent.KEYCODE_DPAD_CENTER, now)
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> if (knob) step(-1) else key(KeyEvent.KEYCODE_BACK, now)
+            KeyEvent.KEYCODE_MEDIA_NEXT -> if (knob) step(1) else first(code, KeyEvent.KEYCODE_DPAD_CENTER, now)
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> if (knob) step(-1) else first(code, KeyEvent.KEYCODE_BACK, now)
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (!repeated && !just(KeyEvent.KEYCODE_DPAD_CENTER, now)) key(KeyEvent.KEYCODE_DPAD_CENTER, now)
             KeyEvent.KEYCODE_MEDIA_REWIND -> if (!repeated && !just(KeyEvent.KEYCODE_BACK, now)) key(KeyEvent.KEYCODE_BACK, now)
+            // As a knob the track keys only move the highlight, so what the car sends to pause or resume goes back
+            KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ->
+                if (knob && !repeated && !just(KeyEvent.KEYCODE_BACK, now)) key(KeyEvent.KEYCODE_BACK, now)
         }
+    }
+
+    /** Sends [code] for the track key [track], unless that key came just before: the first of a run acts for all of it. */
+    private fun first(
+        track: Int,
+        code: Int,
+        now: Long,
+    ) {
+        val before = runs.put(track, now)
+        if (before == null || now - before > RUN_MS) key(code, now)
     }
 
     /** Whether the key was sent to Android Auto a moment ago: the same press of a button, then. */
