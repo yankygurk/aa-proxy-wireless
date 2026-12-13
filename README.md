@@ -42,7 +42,7 @@ With detailed logging on, the log also records what the car's controls send to A
 2. Pair the phone with the car over Bluetooth and turn on Wi-Fi.
 3. Open the app, grant the required permissions, choose your car, and enable auto-start.
 4. Disable wireless Android Auto in the Android Auto settings so Android Auto connects through the proxy: tap the version number 10 times to enable developer mode, open the menu, choose "Developer settings", and disable "Wireless Android Auto".
-5. Start the Android Auto head unit server: in Android Auto settings, open the menu and choose "Start head unit server".
+5. Start the Android Auto head unit server: in Android Auto settings, open the menu and choose "Start head unit server". The server is off again after every phone restart and after an update of Android Auto. The app reminds you after a restart, and when the car is there and the server is not, it says so with a notification that opens the Android Auto settings; it connects by itself once the server runs. If Android Auto takes the connection but does not answer, the server is stuck: choose "Stop head unit server" and then "Start head unit server".
 6. On the first connection, accept the prompt on the car screen if it asks whether to use this device for Android Auto.
 
 ## On-screen notifications API

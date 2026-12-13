@@ -162,6 +162,8 @@ object Diag {
             appendLine("bluetooth links: ${Signals.links(ctx)}")
             appendLine("input devices: ${Signals.devices().ifEmpty { listOf("none besides the phone's own") }.joinToString("; ")}")
             appendLine("wheel keys: ${runCatching { WheelKeys.current?.state() }.getOrNull() ?: "not listening"}")
+            // The head unit server is Android Auto's: its version, the server's port, and what of it other apps may start
+            appendLine("android auto: ${runCatching { Hus.describe(ctx) }.getOrElse { "unknown ($it)" }}")
             val x509 = CertificateFactory.getInstance("X.509")
             listOf("md", "hu").forEach { who ->
                 appendLine(

@@ -97,5 +97,18 @@
 	<string name="tip_bt">Bluetooth and Wi-Fi must be turned on, and the car must be paired with the phone beforehand.</string>
 	<string name="tip_accept">On the first connection, the car may ask whether to use this device for Android Auto. Accept it.</string>
 	<string name="tip_wireless">Disable wireless Android Auto in the Android Auto settings: tap the version 10 times to enable the dev mode, open the menu and choose “Developer settigs”.</string>
-	<string name="tip_hus">Before the drive, start the head unit server: in the Android Auto settings, open the menu and choose “Start head unit server”.</string>
+	<string name="tip_hus">Before the drive, start the head unit server: in the Android Auto settings, open the menu and choose “Start head unit server”. It is off again after every phone restart and after an update of Android Auto; the app then reminds you and shows the way.</string>
+
+	<string name="hus_alerts">Android Auto cannot start</string>
+	<string name="hus_reminders">Reminders</string>
+	<string name="hus_open">Open Android Auto settings</string>
+	<string name="hus_app_info">Tap “Additional settings in the app” at the bottom of this page to reach the Android Auto settings.</string>
+	<string name="hus_start">Start the head unit server</string>
+	<string name="hus_start_text">Android Auto cannot start in the car until it runs. Tap here, then open the three-dot menu and choose “Start head unit server”.</string>
+	<string name="hus_start_help">Android Auto cannot start in the car until its head unit server runs. The server is off after every phone restart and after an update of Android Auto. Open the Android Auto settings with the button below, then open the three-dot menu at the top right and choose “Start head unit server”. The proxy connects by itself about 15 seconds later.</string>
+	<string name="hus_restart">Restart the head unit server</string>
+	<string name="hus_restart_text">Android Auto is not answering. Tap here, then in the three-dot menu choose “Stop head unit server”, and after that “Start head unit server”.</string>
+	<string name="hus_restart_help">Android Auto takes the connection but does not answer: its head unit server is stuck. Open the Android Auto settings with the button below, then in the three-dot menu at the top right choose “Stop head unit server”, and after that “Start head unit server”. The proxy connects by itself about 15 seconds later.</string>
+	<string name="hus_boot">Phone restarted: start the head unit server</string>
+	<string name="hus_boot_text">Android Auto in the car needs its head unit server, which is off after a restart. Tap here, then open the three-dot menu and choose “Start head unit server”.</string>
 </resources>

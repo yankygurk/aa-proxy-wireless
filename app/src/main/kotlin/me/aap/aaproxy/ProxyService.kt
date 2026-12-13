@@ -45,11 +45,27 @@ class ProxyService : Service() {
         // carries no L2CAP at all until Bluetooth is restarted. So RFCOMM waits for a link this old.
         private const val SETTLE_MS = 3_000L
         private const val ACTION_ABSENT = "me.aap.aaproxy.ABSENT"
+
+        // While the head unit server is off or stuck its port is checked this often (see Hus.listening)...
+        private const val SERVER_POLL_MS = 500L
+
+        // ...and since that check is only a hint, a real attempt is made this often: with the server off, with it
+        // stuck (where an attempt takes the car through 15 s of waiting for nothing), and without the check
+        private const val RETRY_OFF_MS = 60_000L
+        private const val RETRY_STUCK_MS = 120_000L
+        private const val RETRY_BLIND_MS = 20_000L
+
+        // A session this old has had its answer from Android Auto: a stuck server gives none, which ends it by 16 s
+        private const val SETTLED_MS = 20_000L
         private val _status = MutableStateFlow("Stopped")
         private val _running = MutableStateFlow(false)
+        private val _attention = MutableStateFlow(Hus.OK)
         private var session: Thread? = null
         val status: StateFlow<String> = _status
         val running: StateFlow<Boolean> = _running
+
+        /** What the head unit server needs from the user: [Hus.OK], [Hus.START] or [Hus.RESTART]. */
+        val attention: StateFlow<Int> = _attention
 
         fun start(ctx: Context) {
             ctx.startForegroundService(Intent(ctx, ProxyService::class.java))
@@ -87,6 +103,15 @@ class ProxyService : Service() {
             Log.i(TAG, "Car absent; grace elapsed, stopping")
             stopSelf()
         }
+    private val settled = Runnable { attention(Hus.OK) }
+
+    /** Nothing listens on the head unit server's port: the user has to start the server. */
+    private class ServerDown(
+        cause: Throwable,
+    ) : IOException("Android Auto head unit server is not running", cause)
+
+    // How a wait for the head unit server ended: the session is over, time for a real attempt, the server came up
+    private enum class Go { END, TRY, READY }
 
     override fun onBind(intent: Intent?) = null
 
@@ -137,6 +162,9 @@ class ProxyService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(stopSoon)
+        handler.removeCallbacks(settled)
+        // The app's screen follows the service; a notification about the server stays for the user to act on
+        _attention.value = Hus.OK
         unregisterReceiver(Overlay.receiver)
         Overlay.hide()
         Overlay.broadcast(this, Intent(Overlay.ACTION_STOPPED))
@@ -160,6 +188,15 @@ class ProxyService : Service() {
         Log.i(TAG, "Status: $s")
         _status.value = s
         synchronized(open) { if (!stopped) nm.notify(1, notification(s)) }
+    }
+
+    /** Tells the user what the head unit server needs, on the app's screen and with a notification; OK takes it back. */
+    @Synchronized
+    private fun attention(need: Int) {
+        // OK always goes through: a notification from an earlier drive, or the reminder after a phone restart, may be there
+        if (need != Hus.OK && _attention.value == need) return
+        _attention.value = need
+        runCatching { Hus.alert(this, need) }.onFailure { Log.w(TAG, "No notification about the head unit server", it) }
     }
 
     private fun <T : Closeable> track(c: T): T {
@@ -212,7 +249,18 @@ class ProxyService : Service() {
         Probe.reset()
         try {
             var attempt = 1
+            // What the head unit server needs from the user before the next attempt
+            var need = Hus.OK
             while (true) {
+                var fresh = false
+                if (need != Hus.OK) {
+                    when (awaitServer(need)) {
+                        Go.END -> return
+                        Go.READY -> fresh = true
+                        Go.TRY -> {}
+                    }
+                    need = Hus.OK
+                }
                 val (phone, car) =
                     try {
                         connect(device)
@@ -221,11 +269,18 @@ class ProxyService : Service() {
                         wifi = null
                         closeAll()
                         if (stopped) return
+                        if (e is ServerDown) {
+                            // Not a failed attempt. The car link is given up until the server is there: see awaitServer
+                            need = Hus.START
+                            continue
+                        }
                         Log.w(TAG, "Attempt $attempt failed", e)
                         status("Error: ${e.message}")
                         if (attempt++ == ATTEMPTS || stop.await(5, TimeUnit.SECONDS)) return
                         continue
                     }
+                // The server was seen coming up, so this is its first connection and it will answer
+                if (fresh) attention(Hus.OK)
                 // The copy of the guidance audio is played here; without a player it only reaches the car
                 val guidance =
                     if (prefs.guidanceCopy) {
@@ -246,6 +301,7 @@ class ProxyService : Service() {
                     try {
                         status("Running")
                         handler.removeCallbacks(stopSoon)
+                        handler.postDelayed(settled, SETTLED_MS)
                         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
                         val phoneFd = ParcelFileDescriptor.fromSocket(phone).detachFd()
                         val carFd =
@@ -265,6 +321,7 @@ class ProxyService : Service() {
                             guidance?.detachFd() ?: -1,
                         )
                     } finally {
+                        handler.removeCallbacks(settled)
                         watch?.close()
                         wheel?.close()
                         guidance?.close()
@@ -277,10 +334,23 @@ class ProxyService : Service() {
                             err.endsWith("phone sent no version response")
                     )
                 status(err?.let { "Error: $it" + if (stale) " (restart the head unit server)" else "" } ?: "Stopped")
+                if (stale) {
+                    // Android Auto will not answer until the server is stopped and started again. While the car is there,
+                    // wait for that instead of ending the session
+                    if (stopped || linkUp == 0L) return
+                    boot = null
+                    wifi = null
+                    closeAll()
+                    need = Hus.RESTART
+                    attempt = 1
+                    continue
+                }
+                // Android Auto took part in this session, so its server is fine
+                attention(Hus.OK)
                 // The car ends sessions (reset, ByeBye) but may keep its Bluetooth link, so no presence event would restart it.
                 // On power-off the link drops within 1 s. Gearhead needs ~0.75 s to tear down: connecting to port 5277
                 // earlier consumes the server's single session.
-                if (stale || stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
+                if (stop.await(2, TimeUnit.SECONDS) || linkUp == 0L) return
                 // After the wait: WifiStartRequest may arrive shortly after the reset
                 boot = boot?.takeIf { it.restartRequested }
                 if (boot == null) wifi = null
@@ -331,16 +401,62 @@ class ProxyService : Service() {
             car = new.connectTcp(net, ep.ip, ep.port)
         }
         track(car)
+        // Only for the log: how the check of the server's port compares with the connection that follows
+        val heard = if (Diag.on) Hus.listening() else null
+        // Last step, exactly once and at once. Every connection the server takes is a session to it, and the car gives up
+        // a link that stays silent (seen: after 10 s to 40 s). A connection made later than that dies on the dead link
+        // and leaves the server stuck. So there is no waiting here: the caller comes back with a new car link.
+        val phone =
+            try {
+                track(Socket(InetAddress.getLoopbackAddress(), Hus.PORT).apply { tcpNoDelay = true })
+            } catch (e: ConnectException) {
+                Log.i(TAG, "Head unit server: nothing listens (port check: $heard)")
+                throw ServerDown(e)
+            }
+        Diag.log { "Head unit server: connected (port check: $heard)" }
         // Read-only: look for any other interface the unit exposes while we are on its Wi-Fi and Bluetooth.
         wifi?.let { Probe.start(this, device, it, ep.ip) }
-        status("Waiting for Android Auto head unit server")
-        // Last step and exactly once: each accepted connection consumes the server's single session
+        return phone to car
+    }
+
+    /**
+     * The head unit server is off ([Hus.START]) or stuck ([Hus.RESTART]): tells the user and waits until a new attempt
+     * is worth it. No car link is held meanwhile, because the car gives a silent one up within seconds and a connection
+     * to the server over a dead link is what leaves the server stuck. The link is made anew once the server is there.
+     */
+    private fun awaitServer(need: Int): Go {
+        val restart = need == Hus.RESTART
+        status(
+            if (restart) {
+                "Android Auto is not answering: restart the head unit server"
+            } else {
+                "Head unit server is off: start it in Android Auto"
+            },
+        )
+        attention(need)
+        // A stuck server still listens: it has to be seen gone before its return counts
+        var gone = !restart
+        val since = SystemClock.elapsedRealtime()
         while (true) {
-            try {
-                return track(Socket(InetAddress.getLoopbackAddress(), 5277).apply { tcpNoDelay = true }) to car
-            } catch (_: ConnectException) {
-                if (stop.await(1, TimeUnit.SECONDS)) throw IOException("Stopped")
+            if (stop.await(SERVER_POLL_MS, TimeUnit.MILLISECONDS)) return Go.END
+            val heard = Hus.listening()
+            when (heard) {
+                false -> {
+                    gone = true
+                }
+
+                true -> {
+                    if (gone) {
+                        Log.i(TAG, "Head unit server is there")
+                        return Go.READY
+                    }
+                }
+
+                null -> {}
             }
+            // The check of the port is only a hint and may tell nothing, so a real attempt now and then
+            val every = if (heard == null) RETRY_BLIND_MS else if (restart) RETRY_STUCK_MS else RETRY_OFF_MS
+            if (SystemClock.elapsedRealtime() - since >= every) return Go.TRY
         }
     }
 }

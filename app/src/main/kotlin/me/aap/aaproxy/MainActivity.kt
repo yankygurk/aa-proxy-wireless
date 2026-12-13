@@ -346,6 +346,7 @@ class MainActivity : ComponentActivity() {
                         R.string.tip_wireless,
                         R.string.tip_hus,
                     ).forEach { Hint(stringResource(it)) }
+                    OutlinedButton({ Hus.openSettings(this@MainActivity) }) { Text(stringResource(R.string.hus_open)) }
                 }
             }
         }
@@ -465,6 +466,7 @@ class MainActivity : ComponentActivity() {
     private fun Status(carName: String?) {
         val running by ProxyService.running.collectAsState()
         val status by ProxyService.status.collectAsState()
+        val need by ProxyService.attention.collectAsState()
         val c = MaterialTheme.colorScheme
         Card(
             Modifier.fillMaxWidth(),
@@ -489,6 +491,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyLarge)
+                // The head unit server is off or stuck: what to do about it, and the way there
+                if (need != Hus.OK) {
+                    Text(
+                        stringResource(if (need == Hus.RESTART) R.string.hus_restart_help else R.string.hus_start_help),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    FilledTonalButton({ Hus.openSettings(this@MainActivity) }, Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.hus_open))
+                    }
+                }
                 if (message.isNotEmpty()) Text(message, color = c.error, style = MaterialTheme.typography.bodyMedium)
                 Button(
                     { if (running) ProxyService.stop(this@MainActivity) else ProxyService.start(this@MainActivity) },

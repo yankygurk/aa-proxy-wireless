@@ -84,6 +84,23 @@
 			android:name=".UpdateReceiver"
 			android:exported="false" />
 
+		<!-- After a phone restart the head unit server of Android Auto is off: a reminder to start it -->
+		<receiver
+			android:name=".BootReceiver"
+			android:exported="false">
+			<intent-filter>
+				<action android:name="android.intent.action.BOOT_COMPLETED" />
+			</intent-filter>
+		</receiver>
+
+		<!-- Opens the Android Auto settings from a notification and finishes at once -->
+		<activity
+			android:name=".HusActivity"
+			android:excludeFromRecents="true"
+			android:exported="false"
+			android:taskAffinity=""
+			android:theme="@android:style/Theme.NoDisplay" />
+
 		<provider
 			android:name="androidx.core.content.FileProvider"
 			android:authorities="${applicationId}.files"
